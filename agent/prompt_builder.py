@@ -285,7 +285,10 @@ COMPLETION_INTEGRITY_GUIDANCE = (
     "When you make a final completion claim for governed, release, security, privacy, "
     "credential, destructive, policy, standards, or final-report work, include concise "
     "closeout evidence: Artifact / 產物, Source / Evidence / 來源證據, Verification / 驗證, "
-    "Limitations / 未能驗證, Knowledge / Docs update decision, and Final status. "
+    "and Final status. Include Limitations / 未能驗證 only when there are actual "
+    "gaps you couldn't verify; include Knowledge / Docs update decision only when "
+    "wiki, skill, or docs actually changed. Do not write fixed placeholder text "
+    "for these two fields. "
     "Do not claim completion from plans, file existence, schema parsing, or partial checks alone. "
     "Use `Final status：尚未可驗收` or `blocked：需要人工處理` when verification or authority is missing."
 )

@@ -647,8 +647,6 @@ def _completion_claim_missing_components(final_response: str) -> list[str]:
         "artifact/產物",
         "source/evidence/來源證據",
         "verification/驗證",
-        "limitations/未能驗證",
-        "knowledge/docs update decision",
         "final status/狀態",
     )
     return [label for label in required if not _completion_claim_component_present(text, label)]

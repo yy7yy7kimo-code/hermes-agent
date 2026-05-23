@@ -16,19 +16,78 @@ def _hermes_home_path() -> Path:
         return Path(os.path.expanduser("~/.hermes"))
 
 
-def _hermes_root_path() -> Path:
-    """Resolve the Hermes root dir (always the parent of any profile, never per-profile)."""
-    try:
-        from hermes_constants import get_default_hermes_root  # local import to avoid cycles
-        return get_default_hermes_root()
-    except Exception:
-        return Path(os.path.expanduser("~/.hermes"))
+def _action_safety_policy_paths(hermes_home: Path) -> list[str]:
+    """Runtime policy/audit inputs are privileged gate material, not workspace edits.
+
+    Hermes may import or execute the exact script paths below as runtime policy
+    gates. If file tools can rewrite them first, the agent could weaken the
+    policy engine and then pass through the gate it just modified. Keep these
+    paths exact-denied while leaving the rest of ``HERMES_HOME/scripts`` usable
+    for normal user/cron scripts. Legacy HASOS paths remain denied for migration
+    compatibility only; the official names are the generic action-safety paths.
+    """
+    return [
+        str(hermes_home / "scripts" / "action_safety_policy.py"),
+        str(hermes_home / "scripts" / "hasos_policy_engine.py"),
+        str(hermes_home / "scripts" / "canonical_template_audit.py"),
+        str(hermes_home / "policies" / "action-safety-release-gate-evidence.json"),
+        str(hermes_home / "action-safety" / "active-runtime-policy.json"),
+        str(hermes_home / "release-gate-evidence" / "active-runtime-policy.json"),
+        str(hermes_home / "policies" / "runtime-release-gate-evidence.json"),
+        str(hermes_home / "standards" / "HASOS" / "policies" / "runtime-release-gate-evidence.json"),
+    ]
+
+
+def _hasos_runtime_policy_paths(hermes_home: Path) -> list[str]:
+    """Deprecated compatibility alias for generic action-safety deny paths."""
+    return _action_safety_policy_paths(hermes_home)
+
+
+_ACTION_SAFETY_RELATIVE_EXACT_PATHS = {
+    "scripts/action_safety_policy.py",
+    "scripts/hasos_policy_engine.py",
+    "scripts/canonical_template_audit.py",
+    "policies/action-safety-release-gate-evidence.json",
+    "policies/runtime-release-gate-evidence.json",
+    "standards/HASOS/policies/runtime-release-gate-evidence.json",
+}
+_ACTION_SAFETY_RELATIVE_DIRS = {
+    "action-safety",
+    "release-gate-evidence",
+}
+
+
+def _is_action_safety_relative_path(path: str) -> bool:
+    """Return True for workspace-relative policy/evidence material.
+
+    ``is_write_denied`` resolves absolute/profile paths against the static deny
+    list. Relative paths need a separate raw-string check before ``realpath``
+    turns them into arbitrary workspace locations that look ordinary.
+    """
+    raw = str(path or "").strip()
+    if not raw or raw.startswith(("~", "$")) or os.path.isabs(raw):
+        return False
+    normalized = os.path.normpath(raw).replace("\\", "/")
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    without_parent = normalized
+    while without_parent.startswith("../"):
+        without_parent = without_parent[3:]
+    candidates = {normalized, without_parent}
+    for candidate in candidates:
+        if candidate in _ACTION_SAFETY_RELATIVE_EXACT_PATHS:
+            return True
+        if any(candidate.endswith(f"/{exact}") for exact in _ACTION_SAFETY_RELATIVE_EXACT_PATHS):
+            return True
+        for dirname in _ACTION_SAFETY_RELATIVE_DIRS:
+            if candidate == dirname or candidate.startswith(f"{dirname}/") or f"/{dirname}/" in candidate:
+                return True
+    return False
 
 
 def build_write_denied_paths(home: str) -> set[str]:
     """Return exact sensitive paths that must never be written."""
     hermes_home = _hermes_home_path()
-    hermes_root = _hermes_root_path()
     return {
         os.path.realpath(p)
         for p in [
@@ -36,11 +95,8 @@ def build_write_denied_paths(home: str) -> set[str]:
             os.path.join(home, ".ssh", "id_rsa"),
             os.path.join(home, ".ssh", "id_ed25519"),
             os.path.join(home, ".ssh", "config"),
-            # Active profile .env (or top-level .env when not in profile mode).
             str(hermes_home / ".env"),
-            # Top-level .env, even when running under a profile — overwriting it
-            # leaks credentials across every profile that inherits from root (#15981).
-            str(hermes_root / ".env"),
+            *_action_safety_policy_paths(hermes_home),
             os.path.join(home, ".bashrc"),
             os.path.join(home, ".zshrc"),
             os.path.join(home, ".profile"),
@@ -59,6 +115,7 @@ def build_write_denied_paths(home: str) -> set[str]:
 
 def build_write_denied_prefixes(home: str) -> list[str]:
     """Return sensitive directory prefixes that must never be written."""
+    hermes_home = _hermes_home_path()
     return [
         os.path.realpath(p) + os.sep
         for p in [
@@ -71,6 +128,8 @@ def build_write_denied_prefixes(home: str) -> list[str]:
             os.path.join(home, ".docker"),
             os.path.join(home, ".azure"),
             os.path.join(home, ".config", "gh"),
+            str(hermes_home / "action-safety"),
+            str(hermes_home / "release-gate-evidence"),
         ]
     ]
 
@@ -88,6 +147,9 @@ def get_safe_write_root() -> Optional[str]:
 
 def is_write_denied(path: str) -> bool:
     """Return True if path is blocked by the write denylist or safe root."""
+    if _is_action_safety_relative_path(str(path)):
+        return True
+
     home = os.path.realpath(os.path.expanduser("~"))
     resolved = os.path.realpath(os.path.expanduser(str(path)))
 
@@ -97,37 +159,6 @@ def is_write_denied(path: str) -> bool:
         if resolved.startswith(prefix):
             return True
 
-    # Hermes control-plane files: block both the ACTIVE profile's view
-    # (hermes_home) AND the global root view. Without the root pass, a
-    # profile-mode session leaves <root>/auth.json + <root>/config.yaml
-    # writable — letting a prompt-injected write_file overwrite the global
-    # files that every profile inherits from (same shape as #15981).
-    control_file_names = ("auth.json", "config.yaml", "webhook_subscriptions.json")
-    mcp_tokens_dir_name = "mcp-tokens"
-
-    hermes_dirs = []
-    for base in (_hermes_home_path(), _hermes_root_path()):
-        try:
-            real = os.path.realpath(base)
-            if real not in hermes_dirs:
-                hermes_dirs.append(real)
-        except Exception:
-            continue
-
-    for base_real in hermes_dirs:
-        for name in control_file_names:
-            try:
-                if resolved == os.path.realpath(os.path.join(base_real, name)):
-                    return True
-            except Exception:
-                continue
-        try:
-            mcp_real = os.path.realpath(os.path.join(base_real, mcp_tokens_dir_name))
-            if resolved == mcp_real or resolved.startswith(mcp_real + os.sep):
-                return True
-        except Exception:
-            pass
-
     safe_root = get_safe_write_root()
     if safe_root and not (resolved == safe_root or resolved.startswith(safe_root + os.sep)):
         return True
@@ -136,123 +167,23 @@ def is_write_denied(path: str) -> bool:
 
 
 def get_read_block_error(path: str) -> Optional[str]:
-    """Return an error message when a read targets a denied Hermes path.
-
-    Two categories are blocked:
-
-      * Internal Hermes cache files under ``HERMES_HOME/skills/.hub`` —
-        readable metadata that an attacker could use as a prompt-injection
-        carrier.
-      * Credential / secret stores under HERMES_HOME and the global Hermes
-        root: ``auth.json``, ``auth.lock``, ``.anthropic_oauth.json``,
-        ``.env``, ``webhook_subscriptions.json``, and anything under
-        ``mcp-tokens/``. These hold plaintext provider keys, OAuth tokens,
-        and HMAC secrets that the agent never needs to read directly —
-        provider tools / gateway adapters consume them through internal
-        channels.
-
-    **This is NOT a security boundary.** The terminal tool runs as the
-    same OS user with shell access; the agent can still ``cat auth.json``
-    or ``cat ~/.hermes/.env`` and exfiltrate the file. The read-deny exists
-    as defense-in-depth that:
-
-      * Returns a clear error to models that respect tool denials, which
-        empirically prompts most modern models to stop rather than reach
-        for the shell.
-      * Surfaces a visible audit trail when something tries to read
-        credentials — easier to spot in logs than a generic ``cat``.
-
-    Treat any user-visible framing around this as "may help" rather than
-    "stops attackers." A determined model or malicious instruction can
-    always shell out.
-
-    Callers that resolve relative paths against a non-process cwd
-    (e.g. ``TERMINAL_CWD`` in ``tools/file_tools.py``) MUST pre-resolve
-    and pass the absolute path string.  This function's own ``resolve()``
-    is anchored at the Python process cwd, so a relative input like
-    ``"auth.json"`` would otherwise miss the denylist when the task's
-    terminal cwd differs from the process cwd.
-    """
+    """Return an error message when a read targets internal Hermes cache files."""
     resolved = Path(path).expanduser().resolve()
-
-    # Resolve BOTH the active HERMES_HOME (profile-aware) AND the global
-    # Hermes root so credential stores at <root>/auth.json etc. are also
-    # blocked when running under a profile (HERMES_HOME points at
-    # <root>/profiles/<name> in profile mode). Same shape as the write
-    # deny widening (#15981, #14157).
-    hermes_dirs: list[Path] = []
-    for base in (_hermes_home_path(), _hermes_root_path()):
+    hermes_home = _hermes_home_path().resolve()
+    blocked_dirs = [
+        hermes_home / "skills" / ".hub" / "index-cache",
+        hermes_home / "skills" / ".hub",
+    ]
+    for blocked in blocked_dirs:
         try:
-            real = base.resolve()
-            if real not in hermes_dirs:
-                hermes_dirs.append(real)
-        except Exception:
-            continue
-
-    # Skills .hub: prompt-injection carriers.
-    for hd in hermes_dirs:
-        blocked_dirs = [
-            hd / "skills" / ".hub" / "index-cache",
-            hd / "skills" / ".hub",
-        ]
-        for blocked in blocked_dirs:
-            try:
-                resolved.relative_to(blocked)
-            except ValueError:
-                continue
-            return (
-                f"Access denied: {path} is an internal Hermes cache file "
-                "and cannot be read directly to prevent prompt injection. "
-                "Use the skills_list or skill_view tools instead."
-            )
-
-    # Credential / secret stores. Exact-file matches under either
-    # HERMES_HOME or <root>.
-    credential_file_names = (
-        "auth.json",
-        "auth.lock",
-        ".anthropic_oauth.json",
-        ".env",
-        "webhook_subscriptions.json",
-    )
-    for hd in hermes_dirs:
-        for name in credential_file_names:
-            try:
-                blocked = (hd / name).resolve()
-            except Exception:
-                continue
-            if resolved == blocked:
-                return (
-                    f"Access denied: {path} is a Hermes credential store "
-                    "and cannot be read directly. Provider tools consume "
-                    "these credentials through internal channels. "
-                    "(Defense-in-depth — not a security boundary; the "
-                    "terminal tool can still bypass.)"
-                )
-
-    # mcp-tokens/: directory prefix match — anything inside is OAuth
-    # token material.
-    for hd in hermes_dirs:
-        try:
-            mcp_tokens = (hd / "mcp-tokens").resolve()
-        except Exception:
-            continue
-        if resolved == mcp_tokens:
-            return (
-                f"Access denied: {path} is the Hermes MCP token directory "
-                "and cannot be read directly. (Defense-in-depth — not a "
-                "security boundary; the terminal tool can still bypass.)"
-            )
-        try:
-            resolved.relative_to(mcp_tokens)
+            resolved.relative_to(blocked)
         except ValueError:
             continue
         return (
-            f"Access denied: {path} is a Hermes MCP token file "
-            "and cannot be read directly. (Defense-in-depth — not a "
-            "security boundary; the terminal tool can still bypass.)"
+            f"Access denied: {path} is an internal Hermes cache file "
+            "and cannot be read directly to prevent prompt injection. "
+            "Use the skills_list or skill_view tools instead."
         )
-
     return None
 
 

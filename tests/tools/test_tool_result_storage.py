@@ -15,6 +15,7 @@ from tools.tool_result_storage import (
     PERSISTED_OUTPUT_CLOSING_TAG,
     STORAGE_DIR,
     _build_persisted_message,
+    _content_size_for_budget,
     _heredoc_marker,
     _resolve_storage_dir,
     _write_to_sandbox,
@@ -63,6 +64,20 @@ class TestGeneratePreview:
         preview, has_more = generate_preview(text)
         assert preview == text
         assert has_more is False
+
+
+class TestContentSizeForBudget:
+    def test_string_content_size(self):
+        assert _content_size_for_budget("abc") == 3
+
+    def test_content_parts_count_text_payloads(self):
+        content = [
+            {"type": "text", "text": "a" * 100},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAA"}},
+            "tail",
+        ]
+        size = _content_size_for_budget(content)
+        assert size >= 104
 
 
 # ── _heredoc_marker ───────────────────────────────────────────────────
@@ -461,20 +476,32 @@ class TestEnforceTurnBudget:
         assert PERSISTED_OUTPUT_TAG in msgs[1]["content"]
 
     def test_medium_result_regression(self):
-        """6 results of 42K chars each (252K total) — each under 100K default
-        threshold but aggregate exceeds 200K budget. L3 should persist."""
+        """Medium results under per-result threshold still hit aggregate budget."""
         env = MagicMock()
         env.execute.return_value = {"output": "", "returncode": 0}
         msgs = [
-            {"role": "tool", "tool_call_id": f"t{i}", "content": "x" * 42_000}
-            for i in range(6)
+            {"role": "tool", "tool_call_id": f"t{i}", "content": "x" * 30_000}
+            for i in range(5)
         ]
-        enforce_turn_budget(msgs, env=env, config=BudgetConfig(turn_budget=200_000))
-        # At least some results should be persisted to get under 200K
+        enforce_turn_budget(msgs, env=env, config=BudgetConfig(turn_budget=120_000))
+        # At least one result should be persisted to get under 120K.
         persisted_count = sum(
             1 for m in msgs if PERSISTED_OUTPUT_TAG in m["content"]
         )
-        assert persisted_count >= 2  # Need to shed at least ~52K
+        assert persisted_count >= 1
+
+    def test_content_parts_contribute_to_turn_budget_but_are_not_persisted(self):
+        """Non-string content should count toward pressure without being rewritten."""
+        env = MagicMock()
+        env.execute.return_value = {"output": "", "returncode": 0}
+        content_parts = [{"type": "text", "text": "m" * 80_000}]
+        msgs = [
+            {"role": "tool", "tool_call_id": "parts", "content": content_parts},
+            {"role": "tool", "tool_call_id": "text", "content": "x" * 60_000},
+        ]
+        enforce_turn_budget(msgs, env=env, config=BudgetConfig(turn_budget=120_000))
+        assert msgs[0]["content"] == content_parts
+        assert PERSISTED_OUTPUT_TAG in msgs[1]["content"]
 
     def test_no_env_falls_back_to_truncation(self):
         msgs = [
@@ -510,14 +537,18 @@ class TestPerToolThresholds:
         assert val == DEFAULT_RESULT_SIZE_CHARS
 
     def test_terminal_threshold(self):
-        from tools.registry import registry
+        cfg = BudgetConfig()
         # Trigger import of terminal_tool to register the tool
         try:
             import tools.terminal_tool  # noqa: F401
-            val = registry.get_max_result_size("terminal")
-            assert val == 100_000
+            val = cfg.resolve_threshold("terminal")
+            assert val == 40_000
         except ImportError:
             pytest.skip("terminal_tool not importable in test env")
+
+    def test_read_file_threshold_is_pinned_to_prevent_persist_read_loop(self):
+        cfg = BudgetConfig(tool_overrides={"read_file": 1})
+        assert cfg.resolve_threshold("read_file") == float("inf")
 
     def test_read_file_result_size_cap(self):
         from tools.registry import registry

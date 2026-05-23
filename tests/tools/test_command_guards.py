@@ -9,6 +9,7 @@ import tools.approval as approval_module
 from tools.approval import (
     approve_session,
     check_all_command_guards,
+    detect_dangerous_command,
     is_approved,
     set_current_session_key,
     reset_current_session_key,
@@ -276,6 +277,39 @@ class TestWarnEmptyFindings:
         desc = cb.call_args[0][1]
         assert "Security scan" in desc
 
+
+
+# ---------------------------------------------------------------------------
+# Action-safety runtime policy/evidence writes
+# ---------------------------------------------------------------------------
+
+class TestActionSafetyRuntimePolicyWriteTargets:
+    @pytest.mark.parametrize("command", [
+        "printf '{}' > $HERMES_HOME/scripts/action_safety_policy.py",
+        "printf '{}' > $HERMES_HOME/scripts/hasos_policy_engine.py",
+        "printf '{}' > $HERMES_HOME/policies/action-safety-release-gate-evidence.json",
+        "printf '{}' > ${HERMES_HOME}/action-safety/active-runtime-policy.json",
+        "cp /tmp/policy.json $HOME/.hermes/action-safety/active-runtime-policy.json",
+        "tee /Users/example/.hermes/action-safety/agent-created-policy.json",
+        # Legacy migration compatibility targets remain protected too.
+        "printf '{}' > $HERMES_HOME/standards/HASOS/policies/runtime-release-gate-evidence.json",
+        "printf '{}' > ${HERMES_HOME}/policies/runtime-release-gate-evidence.json",
+        "printf '{}' > ~/.hermes/release-gate-evidence/active-runtime-policy.json",
+        "tee /Users/example/.hermes/release-gate-evidence/agent-created-release-gate.json",
+        "cp /tmp/policy.json $HOME/.hermes/release-gate-evidence/active-runtime-policy.json",
+        # Relative workspace paths must be guarded too; Codex review found that
+        # absolute / $HERMES_HOME coverage alone left shell redirection gaps.
+        "printf '{}' > scripts/action_safety_policy.py",
+        "printf '{}' > scripts/hasos_policy_engine.py",
+        "printf '{}' > scripts/canonical_template_audit.py",
+        "printf '{}' > policies/action-safety-release-gate-evidence.json",
+        "printf '{}' > action-safety/agent-created-policy.json",
+        "printf '{}' > release-gate-evidence/agent-created-release-gate.json",
+    ])
+    def test_policy_and_evidence_write_targets_are_dangerous(self, command):
+        dangerous, _key, description = detect_dangerous_command(command)
+        assert dangerous is True
+        assert "overwrite" in description
 
 
 # ---------------------------------------------------------------------------

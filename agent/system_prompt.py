@@ -130,6 +130,18 @@ def build_system_prompt_parts(agent: Any, system_message: Optional[str] = None) 
     nous_subscription_prompt = _r.build_nous_subscription_prompt(agent.valid_tool_names)
     if nous_subscription_prompt:
         stable_parts.append(nous_subscription_prompt)
+    stable_parts.append(_r.build_completion_integrity_guidance())
+    runtime_guidance = _r.build_action_safety_runtime_guidance()
+    if runtime_guidance:
+        # Runtime-ready standards slice: intentionally compact, local, and
+        # testable. This is stronger than context-file discovery but still
+        # guidance unless paired with event/scorecard hooks.
+        stable_parts.append(runtime_guidance)
+    else:
+        # Fallback routing reminders for installations without compact local
+        # runtime guidance. Avoid duplicating the same rules when guidance is
+        # present because system-prompt weight matters.
+        stable_parts.append(_r.ROUTING_GUIDANCE)
     # Tool-use enforcement: tells the model to actually call tools instead
     # of describing intended actions.  Controlled by config.yaml
     # agent.tool_use_enforcement:

@@ -37,6 +37,7 @@ import concurrent.futures
 import contextvars
 import copy
 import hashlib
+import importlib.util
 import json
 import logging
 logger = logging.getLogger(__name__)
@@ -44,6 +45,7 @@ import os
 import random
 import re
 import ssl
+import subprocess
 import sys
 import tempfile
 import time
@@ -127,8 +129,7 @@ from agent.error_classifier import classify_api_error, FailoverReason
 from agent.prompt_builder import (
     DEFAULT_AGENT_IDENTITY, PLATFORM_HINTS,
     MEMORY_GUIDANCE, SESSION_SEARCH_GUIDANCE, SKILLS_GUIDANCE,
-    HERMES_AGENT_HELP_GUIDANCE,
-    KANBAN_GUIDANCE,
+    HERMES_AGENT_HELP_GUIDANCE, KANBAN_GUIDANCE, ROUTING_GUIDANCE,
     build_nous_subscription_prompt,
 )
 from agent.model_metadata import (
@@ -142,7 +143,7 @@ from agent.model_metadata import (
 from agent.context_compressor import ContextCompressor
 from agent.subdirectory_hints import SubdirectoryHintTracker
 from agent.prompt_caching import apply_anthropic_cache_control
-from agent.prompt_builder import build_skills_system_prompt, build_context_files_prompt, build_environment_hints, load_soul_md, TOOL_USE_ENFORCEMENT_GUIDANCE, TOOL_USE_ENFORCEMENT_MODELS, GOOGLE_MODEL_OPERATIONAL_GUIDANCE, OPENAI_MODEL_EXECUTION_GUIDANCE
+from agent.prompt_builder import build_skills_system_prompt, build_context_files_prompt, build_environment_hints, load_soul_md, build_completion_integrity_guidance, build_action_safety_runtime_guidance, TOOL_USE_ENFORCEMENT_GUIDANCE, TOOL_USE_ENFORCEMENT_MODELS, GOOGLE_MODEL_OPERATIONAL_GUIDANCE, OPENAI_MODEL_EXECUTION_GUIDANCE
 from agent.usage_pricing import estimate_usage_cost, normalize_usage
 from agent.codex_responses_adapter import (
     _derive_responses_function_call_id as _codex_derive_responses_function_call_id,
@@ -204,6 +205,669 @@ from agent.tool_dispatch_helpers import (
 from utils import atomic_json_write, base_url_host_matches, base_url_hostname, env_var_enabled, normalize_proxy_url
 from hermes_cli.config import cfg_get
 
+
+
+_COMPLETION_CLAIM_EXPLICIT_TASK_MARKERS = (
+    "hasos", "標準", "standard", "standards", "wiki", "template", "模板",
+    "standards-invocation-map", "release-security-gate", "fixed-paste",
+    "canonical", "source ledger", "closeout", "完成報告", "商用品質",
+    "commercial-quality", "final report", "completion report", "acceptance",
+    "驗收", "政策", "policy",
+)
+
+_COMPLETION_CLAIM_HIGH_RISK_TASK_MARKERS = (
+    "app store", "appstore", "testflight", "release", "upload", "submission",
+    "上架", "送審", "隱私", "privacy", "privacy policy", "privacy manifest",
+    "marketing url", "support url", "contact url", "security", "secure",
+    "安全", "signing", "credential", "credentials", "secret", "secrets",
+    "destructive", "delete", "刪除", "credentials", "token",
+)
+
+_COMPLETION_CLAIM_PERMISSION_MARKERS = ("permission", "permissions", "權限")
+_COMPLETION_CLAIM_FILESYSTEM_PERMISSION_CONTEXT_MARKERS = (
+    "file permission", "file permissions", "filesystem permission", "filesystem permissions",
+    "directory permission", "directory permissions", "folder permission", "folder permissions",
+    "cache permission", "cache permissions", "local cache", "/tmp", "~/", "chmod", "chown", "acl",
+    "posix", "unix permission", "unix permissions", "檔案權限", "文件權限",
+    "資料夾權限", "快取權限", "本機快取",
+)
+
+_COMPLETION_CLAIM_APP_PERMISSION_TASK_MARKERS = (
+    "app permission", "app permissions", "privacy permission", "permission prompt",
+    "camera permission", "microphone permission", "contacts permission",
+    "photo permission", "photos permission", "location permission", "notification permission",
+    "app 權限", "相機權限", "麥克風權限", "聯絡人權限", "通訊錄權限",
+    "照片權限", "相簿權限", "定位權限", "通知權限", "權限提示", "權限說明",
+)
+
+_COMPLETION_CLAIM_FINAL_RESPONSE_TASK_MARKERS = (
+    "hasos", "standards wiki", "wiki", "template", "app store", "appstore",
+    "testflight", "release", "upload", "submission", "上架", "送審",
+    "隱私", "privacy", "privacy policy", "privacy manifest", "permission prompt",
+    "權限提示", "完成報告", "final report", "security", "安全", "credentials",
+)
+
+_COMPLETION_CLAIM_EXPLANATORY_FOLLOWUP_MARKERS = (
+    "原因是什麼", "原因為何", "為什麼", "爲什麼", "why",
+    "什麼意思", "意思是什麼", "這些回覆的意思", "沒有給我結論",
+    "結論是什麼", "總結的原因", "重覆回答", "重複回答",
+)
+
+_COMPLETION_CLAIM_EXPLANATORY_ACTION_MARKERS = (
+    "修", "修改", "除錯", "debug", "fix", "實作", "落地", "執行",
+    "開始", "優化", "完成", "測試", "驗證", "上架", "送審",
+)
+
+_COMPLETION_CLAIM_MARKERS = (
+    "完成", "已完成", "已落地", "已實作", "已更新", "已修正", "pass",
+    "passed", "done", "implemented", "verified", "驗證通過", "可驗收",
+    "可上架", "ready", "no blocker", "no blockers", "已安全",
+)
+
+_COMPLETION_CLAIM_EVIDENCE_MARKERS = (
+    "證據", "evidence", "驗證", "verification", "測試", "pytest", "pass",
+    "passed", "diff_check", "secret_scan", "backup", "artifact", "檔案",
+)
+
+_COMPLETION_CLAIM_ARTIFACT_MARKERS = (
+    "artifact", "artifacts", "產物", "成果物", "目標產物", "檔案", "app", "version",
+    "build", "submission", "review submission", "app store version", "版本", "建置",
+    "送審", "上架",
+)
+
+_COMPLETION_CLAIM_SOURCE_MARKERS = (
+    "source", "sources", "來源", "source/evidence", "evidence", "證據", "api",
+    "read-back", "readback", "讀回", "screenshot", "截圖", "log", "日誌", "asc",
+    "app store connect",
+)
+
+_COMPLETION_CLAIM_VERIFICATION_MARKERS = (
+    "verification", "verify", "verified", "驗證", "檢查", "測試", "pytest", "pass",
+    "passed", "read-back", "讀回", "狀態確認", "verification evidence",
+)
+
+_COMPLETION_CLAIM_LIMITATION_MARKERS = (
+    "限制", "邊界", "不能宣稱", "不能做", "未能驗證", "limitation",
+    "boundary", "unverified", "not claim", "not completed",
+)
+
+_COMPLETION_CLAIM_KNOWLEDGE_UPDATE_MARKERS = (
+    "wiki / skill", "wiki/skill", "wiki_update_candidate", "update decision",
+    "更新決策", "no-update", "proposal", "不更新", "技能更新", "標準更新",
+    "knowledge update", "docs update", "documentation update", "知識更新",
+    "文件更新", "docs/skill",
+)
+
+_HASOS_CLOSEOUT_EXPLICIT_TASK_MARKERS = _COMPLETION_CLAIM_EXPLICIT_TASK_MARKERS
+_HASOS_CLOSEOUT_HIGH_RISK_TASK_MARKERS = _COMPLETION_CLAIM_HIGH_RISK_TASK_MARKERS
+_HASOS_CLOSEOUT_PERMISSION_MARKERS = _COMPLETION_CLAIM_PERMISSION_MARKERS
+_HASOS_CLOSEOUT_FILESYSTEM_PERMISSION_CONTEXT_MARKERS = _COMPLETION_CLAIM_FILESYSTEM_PERMISSION_CONTEXT_MARKERS
+_HASOS_CLOSEOUT_APP_PERMISSION_TASK_MARKERS = _COMPLETION_CLAIM_APP_PERMISSION_TASK_MARKERS
+_HASOS_CLOSEOUT_FINAL_RESPONSE_TASK_MARKERS = _COMPLETION_CLAIM_FINAL_RESPONSE_TASK_MARKERS
+_HASOS_COMPLETION_CLAIM_MARKERS = _COMPLETION_CLAIM_MARKERS
+_HASOS_CLOSEOUT_EVIDENCE_MARKERS = _COMPLETION_CLAIM_EVIDENCE_MARKERS
+_HASOS_CLOSEOUT_ARTIFACT_MARKERS = _COMPLETION_CLAIM_ARTIFACT_MARKERS
+_HASOS_CLOSEOUT_SOURCE_MARKERS = _COMPLETION_CLAIM_SOURCE_MARKERS
+_HASOS_CLOSEOUT_VERIFICATION_MARKERS = _COMPLETION_CLAIM_VERIFICATION_MARKERS
+_HASOS_CLOSEOUT_LIMITATION_MARKERS = _COMPLETION_CLAIM_LIMITATION_MARKERS
+_HASOS_CLOSEOUT_WIKI_SKILL_MARKERS = _COMPLETION_CLAIM_KNOWLEDGE_UPDATE_MARKERS
+
+_COMPLETION_CLAIM_LABEL_ALIASES = {
+    "artifact/產物": ("artifact / 產物", "artifact", "artifacts", "產物", "成果物"),
+    "source/evidence/來源證據": (
+        "source / evidence / 來源證據", "source / evidence", "sources / evidence",
+        "source", "sources", "evidence", "來源證據", "來源", "證據",
+    ),
+    "verification/驗證": ("verification / 驗證", "verification", "verify", "驗證"),
+    "limitations/未能驗證": (
+        "limitations / 未能驗證", "limitations", "limitation", "未能驗證", "限制", "邊界",
+    ),
+    "knowledge/docs update decision": (
+        "knowledge / docs update decision", "knowledge/docs update decision",
+        "knowledge update decision", "docs update decision", "docs / skill update decision",
+        "docs/skill update decision", "docs / skill", "documentation update decision",
+        "知識更新決策", "文件更新決策",
+        "wiki / skill update decision", "wiki / skill", "wiki/skill",
+        "wiki_update_candidate", "wiki decision", "skill decision", "wiki 更新決策",
+        "skill 更新決策", "標準更新決策", "技能更新決策",
+    ),
+    "final status/狀態": ("final status", "status", "狀態", "final status / 狀態"),
+}
+_HASOS_CLOSEOUT_LABEL_ALIASES = _COMPLETION_CLAIM_LABEL_ALIASES
+_COMPLETION_CLAIM_LABEL_BOUNDARY_RE = re.compile(
+    r"(?im)(?:^|[\n。；;])\s*(?:"
+    + "|".join(
+        re.escape(label)
+        for aliases in _COMPLETION_CLAIM_LABEL_ALIASES.values()
+        for label in sorted(aliases, key=len, reverse=True)
+    )
+    + r")\s*[:：-]"
+)
+_HASOS_CLOSEOUT_LABEL_BOUNDARY_RE = _COMPLETION_CLAIM_LABEL_BOUNDARY_RE
+_COMPLETION_CLAIM_PLACEHOLDER_RE = re.compile(
+    r"(?i)^\s*(?:無|none|n/a|na|null|未提供|沒有|待補|tbd|todo|unknown|未能驗證|<[^>]+>|\.{2,}|-+)\s*[。.!；;]*\s*$"
+)
+_COMPLETION_CLAIM_PLACEHOLDER_PREFIX_RE = re.compile(
+    r"(?i)^\s*(?:無|none|n/a|na|null|未提供|沒有|待補|tbd|todo|unknown|未能驗證|<[^>]+>|\.{2,}|-+)(?:\b|[\s，,。；;:：\-])"
+)
+_COMPLETION_CLAIM_UNRESOLVED_PLACEHOLDER_RE = re.compile(
+    r"(?i)(?:n/a|\bna\b|null|未提供|待補|稍後補|tbd|todo|unknown|未能驗證|<[^>]+>|\.{2,})"
+)
+_COMPLETION_CLAIM_LIMITATION_UNRESOLVED_PLACEHOLDER_RE = re.compile(
+    r"(?i)(?:n/a|\bna\b|null|未提供|待補|稍後補|tbd|todo|unknown|<[^>]+>|\.{2,})"
+)
+_HASOS_CLOSEOUT_PLACEHOLDER_RE = _COMPLETION_CLAIM_PLACEHOLDER_RE
+_HASOS_CLOSEOUT_PLACEHOLDER_PREFIX_RE = _COMPLETION_CLAIM_PLACEHOLDER_PREFIX_RE
+_HASOS_CLOSEOUT_UNRESOLVED_PLACEHOLDER_RE = _COMPLETION_CLAIM_UNRESOLVED_PLACEHOLDER_RE
+_HASOS_CLOSEOUT_LIMITATION_UNRESOLVED_PLACEHOLDER_RE = _COMPLETION_CLAIM_LIMITATION_UNRESOLVED_PLACEHOLDER_RE
+
+
+def _completion_claim_value_is_placeholder(value: str, *, allow_none_value: bool = False) -> bool:
+    text = value or ""
+    if allow_none_value:
+        normalized = re.sub(r"[\s。.!；;]+", "", text.lower())
+        if normalized in {"無", "none", "沒有"}:
+            return False
+        if re.match(r"(?i)^\s*(?:無|none|沒有)(?:\b|[\s，,。；;:：\-])", text):
+            return True
+        return _COMPLETION_CLAIM_LIMITATION_UNRESOLVED_PLACEHOLDER_RE.search(text) is not None
+    return (
+        _COMPLETION_CLAIM_PLACEHOLDER_RE.fullmatch(text) is not None
+        or _COMPLETION_CLAIM_PLACEHOLDER_PREFIX_RE.search(text) is not None
+        or _COMPLETION_CLAIM_UNRESOLVED_PLACEHOLDER_RE.search(text) is not None
+    )
+
+def _hasos_closeout_value_is_placeholder(value: str, *, allow_none_value: bool = False) -> bool:
+    return _completion_claim_value_is_placeholder(value, allow_none_value=allow_none_value)
+
+
+def _completion_claim_component_value(text: str, component: str) -> str:
+    aliases = _COMPLETION_CLAIM_LABEL_ALIASES[component]
+    label_pattern = "|".join(re.escape(label) for label in sorted(aliases, key=len, reverse=True))
+    match = re.search(rf"(?is)(?:^|[\n。；;])\s*(?:{label_pattern})\s*[:：-]\s*", text or "")
+    if not match:
+        return ""
+    next_match = _COMPLETION_CLAIM_LABEL_BOUNDARY_RE.search(text or "", match.end())
+    end = next_match.start() if next_match else len(text or "")
+    return (text or "")[match.end():end].strip()
+
+
+def _hasos_closeout_component_value(text: str, component: str) -> str:
+    if component == "wiki/skill update decision":
+        component = "knowledge/docs update decision"
+    return _completion_claim_component_value(text, component)
+
+
+_COMPLETION_CLAIM_WEAK_EVIDENCE_RE = re.compile(
+    r"(?i)^\s*(?:"
+    r"file\s+(?:exists?|created)|檔案(?:存在|已建立)|"
+    r"schema\s+(?:parsed|valid)|(?:schema|json|yaml)\s+parse(?:d)?|schema\s+通過|"
+    r"roadmap\s+(?:written|created)|plan\s+(?:written|created)|只(?:有|是)?(?:計畫|roadmap)|"
+    r"prompt\s+guidance\s+(?:exists?|written)|(?:只有|僅有).*(?:prompt|指引)|"
+    r"build\s+passed\s+only|only\s+build\s+passed|只有\s*(?:build|建置)\s*(?:passed|通過)"
+    r")(?:\s*[。.!；;,，-].*)?$"
+)
+
+
+def _completion_claim_value_is_weak_evidence(value: str) -> bool:
+    return _COMPLETION_CLAIM_WEAK_EVIDENCE_RE.search(value or "") is not None
+
+
+def _completion_claim_component_present(text: str, component: str) -> bool:
+    value = _completion_claim_component_value(text, component)
+    if not value:
+        return False
+    if component in {
+        "source/evidence/來源證據",
+        "verification/驗證",
+    } and _completion_claim_value_is_weak_evidence(value):
+        return False
+    if component in {
+        "artifact/產物",
+        "source/evidence/來源證據",
+        "verification/驗證",
+        "knowledge/docs update decision",
+        "final status/狀態",
+    }:
+        return not _completion_claim_value_is_placeholder(value)
+    if component == "limitations/未能驗證":
+        return not _completion_claim_value_is_placeholder(value, allow_none_value=True)
+    return True
+
+
+def _hasos_closeout_component_present(text: str, component: str) -> bool:
+    if component == "wiki/skill update decision":
+        component = "knowledge/docs update decision"
+    return _completion_claim_component_present(text, component)
+
+
+_COMPLETION_CLAIM_SECRET_RE = re.compile(
+    r"(?is)(sk-[A-Za-z0-9_-]{10,}|gh[pousr]_[A-Za-z0-9_]{10,}|xox[baprs]-[A-Za-z0-9-]{10,}|"
+    r"AIza[0-9A-Za-z_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----|"
+    r"(?:api[_-]?key|token|secret|password|passwd|client[_-]?secret)\s*[:=]\s*['\"]?[^\s'\"]{8,})"
+)
+_HASOS_CLOSEOUT_SECRET_RE = _COMPLETION_CLAIM_SECRET_RE
+_HASOS_POLICY_ENGINE_CACHE: tuple[Path | None, Any | None] = (None, None)
+
+
+def _hasos_load_policy_engine_for_closeout() -> Any | None:
+    global _HASOS_POLICY_ENGINE_CACHE
+    path = get_hermes_home() / "scripts" / "hasos_policy_engine.py"
+    cached_path, cached_module = _HASOS_POLICY_ENGINE_CACHE
+    if cached_path == path:
+        return cached_module
+    module: Any | None = None
+    try:
+        if path.exists():
+            spec = importlib.util.spec_from_file_location("hasos_policy_engine_for_closeout", path)
+            if spec is not None and spec.loader is not None:
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+    except Exception:
+        module = None
+    _HASOS_POLICY_ENGINE_CACHE = (path, module)
+    return module
+
+
+def _completion_claim_redact_text(text: str) -> str:
+    """Best-effort display redaction before gate metadata/response replay."""
+    raw = text or ""
+    # Compatibility only: local HASOS installs may provide stronger redaction,
+    # but the built-in completion gate must remain functional without it.
+    module = _hasos_load_policy_engine_for_closeout()
+    try:
+        sanitize_text = getattr(module, "sanitize_text", None) if module is not None else None
+        if callable(sanitize_text):
+            raw = sanitize_text(raw)
+        else:
+            redact = getattr(module, "redact", None) if module is not None else None
+            if callable(redact):
+                redacted = redact(raw)
+                if isinstance(redacted, str):
+                    raw = redacted
+    except Exception:
+        pass
+    return _COMPLETION_CLAIM_SECRET_RE.sub("[REDACTED]", raw)
+
+
+def _hasos_redact_closeout_text(text: str) -> str:
+    return _completion_claim_redact_text(text)
+
+
+def _completion_claim_marker_matches(text: str, marker: str) -> bool:
+    lowered_marker = marker.lower()
+    if re.fullmatch(r"[a-z0-9_ -]+", lowered_marker):
+        pattern = r"(?<![a-z0-9_])" + re.escape(lowered_marker) + r"(?![a-z0-9_])"
+        return re.search(pattern, text) is not None
+    if lowered_marker == "可驗收":
+        return re.search(r"(?<!尚未)(?<!不)可驗收", text) is not None
+    return lowered_marker in text
+
+
+def _hasos_text_has_any(text: str, markers: tuple[str, ...]) -> bool:
+    return _completion_claim_text_has_any(text, markers)
+
+
+def _completion_claim_text_has_any(text: str, markers: tuple[str, ...]) -> bool:
+    lowered = (text or "").lower()
+    return any(_completion_claim_marker_matches(lowered, marker) for marker in markers)
+
+
+def _completion_claim_is_explanatory_followup(user_message: str) -> bool:
+    """Return True for meta questions about a prior answer, not task completion.
+
+    These turns should preserve the assistant's diagnosis even if the answer
+    mentions words like "已完成" while explaining a previous gate failure.
+    Direct action requests such as "直接除錯" must still run the gate.
+    """
+    user_text = user_message or ""
+    if not _completion_claim_text_has_any(user_text, _COMPLETION_CLAIM_EXPLANATORY_FOLLOWUP_MARKERS):
+        return False
+    return not _completion_claim_text_has_any(user_text, _COMPLETION_CLAIM_EXPLANATORY_ACTION_MARKERS)
+
+
+def _completion_claim_config_enabled() -> bool:
+    """Return the config-backed default for the built-in completion gate.
+
+    Environment variables still win; this makes the official
+    ``agent.completion_claim_gate.enabled`` config surface real while keeping
+    import-time dependencies lazy and failure-tolerant for partial installs.
+    """
+    try:
+        from hermes_cli.config import load_config
+
+        agent_cfg = (load_config() or {}).get("agent", {})
+        gate_cfg = agent_cfg.get("completion_claim_gate", {})
+        if isinstance(gate_cfg, dict) and "enabled" in gate_cfg:
+            return bool(gate_cfg.get("enabled"))
+    except Exception:
+        pass
+    return True
+
+
+def _completion_claim_gate_enabled() -> bool:
+    """Generic, official-friendly completion-claim policy switch.
+
+    Official Hermes disables the built-in generic gate through
+    ``HERMES_COMPLETION_CLAIM_GATE=0`` or
+    ``agent.completion_claim_gate.enabled=false``.  The deprecated
+    ``HERMES_HASOS_CLOSEOUT_GATE`` switch is honored only by the legacy
+    compatibility wrapper below.
+    """
+    env_value = os.environ.get("HERMES_COMPLETION_CLAIM_GATE")
+    if env_value is not None:
+        return env_value.strip().lower() not in {
+            "0", "false", "no", "off", "disabled",
+        }
+    return _completion_claim_config_enabled()
+
+
+def _hasos_closeout_gate_enabled() -> bool:
+    return _completion_claim_gate_enabled() and os.environ.get("HERMES_HASOS_CLOSEOUT_GATE", "1").strip().lower() not in {
+        "0", "false", "no", "off", "disabled",
+    }
+
+
+def _completion_claim_gate_needed(user_message: Any, final_response: str) -> bool:
+    if not _completion_claim_gate_enabled():
+        return False
+    if not isinstance(user_message, str):
+        return False
+    # Scope detection must be based on the user's task, not on the model's
+    # final-response wording.  Otherwise generic assistant phrases such as
+    # "Done" or "passed" can combine with ordinary user text like "file
+    # permission error" and falsely rewrite non-HASOS answers.
+    user_text = user_message or ""
+    has_permission_marker = _completion_claim_text_has_any(user_text, _COMPLETION_CLAIM_PERMISSION_MARKERS)
+    has_app_permission_marker = _completion_claim_text_has_any(user_text, _COMPLETION_CLAIM_APP_PERMISSION_TASK_MARKERS)
+    filesystem_permission_context = _completion_claim_text_has_any(
+        user_text,
+        _COMPLETION_CLAIM_FILESYSTEM_PERMISSION_CONTEXT_MARKERS,
+    )
+    claims_completion = _completion_response_claims_completion(final_response)
+    if not claims_completion:
+        return False
+    if _completion_claim_is_explanatory_followup(user_text):
+        return False
+    return (
+        _completion_claim_text_has_any(user_text, _COMPLETION_CLAIM_EXPLICIT_TASK_MARKERS)
+        or _completion_claim_text_has_any(user_text, _COMPLETION_CLAIM_HIGH_RISK_TASK_MARKERS)
+        or has_app_permission_marker
+        or (has_permission_marker and not filesystem_permission_context)
+        or _completion_claim_text_has_any(final_response, _COMPLETION_CLAIM_EXPLICIT_TASK_MARKERS)
+        or _completion_claim_text_has_any(final_response, _COMPLETION_CLAIM_HIGH_RISK_TASK_MARKERS)
+        or _completion_claim_text_has_any(final_response, _COMPLETION_CLAIM_FINAL_RESPONSE_TASK_MARKERS)
+    )
+
+
+def _hasos_closeout_gate_needed(user_message: Any, final_response: str) -> bool:
+    if not _hasos_closeout_gate_enabled():
+        return False
+    return _completion_claim_gate_needed(user_message, final_response)
+
+
+_COMPLETION_CLAIM_NEGATED_STATUS_RE = re.compile(
+    r"(?i)(?:final\s*status|狀態|status)\s*[:：-]\s*"
+    r"(?:尚未可驗收|不可驗收|blocked|blocker|incomplete|not\s+complete|not\s+completed|未完成|需要人工處理|需人工處理)"
+)
+_COMPLETION_CLAIM_PROGRESS_ONLY_RE = re.compile(
+    r"(?i)(?:目前|尚未|仍在|還在|blocked|blocker|unavailable|offline|not\s+complete|not\s+completed|未完成)"
+)
+
+
+def _completion_response_claims_completion(final_response: str) -> bool:
+    text = final_response or ""
+    if _COMPLETION_CLAIM_NEGATED_STATUS_RE.search(text):
+        return False
+    if not _completion_claim_text_has_any(text, _COMPLETION_CLAIM_MARKERS):
+        return False
+    # If the response is explicitly framed as blocked / in-progress / not yet
+    # acceptable, treat evidence words like "build passed" as progress evidence,
+    # not as a final completion claim.  This prevents noisy Telegram warnings on
+    # device-offline, install-blocked, and other checkpoint reports.
+    if (
+        _COMPLETION_CLAIM_PROGRESS_ONLY_RE.search(text)
+        and not _COMPLETION_CLAIM_LABEL_BOUNDARY_RE.search(text)
+        and not re.search(
+            r"(?i)(?:final\s*status|狀態|status)\s*[:：-]\s*(?:可驗收|complete|completed|done|pass|passed)",
+            text,
+        )
+    ):
+        return False
+    return True
+
+
+def _hasos_response_claims_completion(final_response: str) -> bool:
+    return _completion_response_claims_completion(final_response)
+
+
+def _completion_claim_missing_components(final_response: str) -> list[str]:
+    text = final_response or ""
+    required = (
+        "artifact/產物",
+        "source/evidence/來源證據",
+        "verification/驗證",
+        "limitations/未能驗證",
+        "knowledge/docs update decision",
+        "final status/狀態",
+    )
+    return [label for label in required if not _completion_claim_component_present(text, label)]
+
+
+def _hasos_closeout_missing_components(final_response: str) -> list[str]:
+    return [
+        "wiki/skill update decision" if label == "knowledge/docs update decision" else label
+        for label in _completion_claim_missing_components(final_response)
+    ]
+
+
+def _hasos_response_has_closeout_evidence(final_response: str) -> bool:
+    return not _completion_claim_missing_components(final_response)
+
+
+def _completion_claim_repair_template(missing_components: list[str]) -> str:
+    missing = "、".join(missing_components) if missing_components else "未列明"
+    return (
+        "\n\n目前缺少："
+        f"{missing}。"
+        "我會先補查/讀回狀態，再用精簡 closeout 回覆；完整模板只保留在內部驗證邏輯與日誌中。"
+    )
+
+
+def _completion_claim_warning_suffix(missing_components: list[str], reason_text: str) -> str:
+    return (
+        "\n\n---\n"
+        "Completion claim gate：目前尚未可驗收，缺少完成驗收證據，已暫停完成宣稱。\n"
+        f"原因：{reason_text}。"
+        + _completion_claim_repair_template(missing_components)
+    )
+
+
+def _hasos_closeout_repair_template(missing_components: list[str]) -> str:
+    legacy_missing = [
+        "knowledge/docs update decision" if item == "wiki/skill update decision" else item
+        for item in missing_components
+    ]
+    return _completion_claim_repair_template(legacy_missing)
+
+
+def _run_hasos_template_quality_gate(timeout_seconds: int = 12) -> dict:
+    """Run the local read-only HASOS template quality gate when installed.
+
+    This gate is deliberately local/read-only.  It never prints credentials and
+    returns a compact metadata dict suitable for the conversation result.
+    """
+    script = get_hermes_home() / "scripts" / "canonical_template_audit.py"
+    if not script.is_file():
+        return {
+            "status": "skipped",
+            "passed": None,
+            "reason": "canonical_template_audit.py not installed",
+            "script": str(script),
+        }
+
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(script)],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=timeout_seconds,
+        )
+    except subprocess.TimeoutExpired:
+        return {
+            "status": "failed",
+            "passed": False,
+            "reason": f"quality gate timed out after {timeout_seconds}s",
+            "script": str(script),
+        }
+    except OSError as exc:
+        return {
+            "status": "failed",
+            "passed": False,
+            "reason": f"quality gate could not run: {exc}",
+            "script": str(script),
+        }
+
+    stdout = (proc.stdout or "").strip()
+    stderr = (proc.stderr or "").strip()
+    try:
+        payload = json.loads(stdout) if stdout else {}
+    except json.JSONDecodeError:
+        payload = {}
+
+    summary = payload.get("summary") if isinstance(payload, dict) else None
+    passed = bool(
+        proc.returncode == 0
+        and isinstance(summary, dict)
+        and summary.get("passed") is True
+    )
+    return {
+        "status": "passed" if passed else "failed",
+        "passed": passed,
+        "exit_code": proc.returncode,
+        "taskID": payload.get("taskID") if isinstance(payload, dict) else None,
+        "template_count_found": payload.get("template_count_found") if isinstance(payload, dict) else None,
+        "runtime_guidance_chars": payload.get("runtime_guidance_chars") if isinstance(payload, dict) else None,
+        "failures": payload.get("failures", []) if isinstance(payload, dict) else [],
+        "warnings": payload.get("warnings", []) if isinstance(payload, dict) else [],
+        "stderr_preview": _hasos_redact_closeout_text(stderr)[:300] if stderr else "",
+        "script": str(script),
+    }
+
+
+def _evaluate_completion_claim_gate_impl(
+    user_message: Any,
+    final_response: str,
+    *,
+    use_legacy_hasos_switch: bool = False,
+) -> tuple[str, dict | None, bool]:
+    """Apply the built-in generic completion-claim gate.
+
+    The gate is intentionally narrow: ordinary low-risk chats are untouched.
+    For governed or high-risk tasks, a final completion claim must include
+    artifact, evidence, verification, limitations, and knowledge/docs update
+    decision fields.  It does not require HASOS standards files or scripts.
+    """
+    if use_legacy_hasos_switch:
+        if not _hasos_closeout_gate_needed(user_message, final_response):
+            return final_response, None, False
+    elif not _completion_claim_gate_needed(user_message, final_response):
+        return final_response, None, False
+
+    claims_completion = _completion_response_claims_completion(final_response)
+    if not claims_completion:
+        return final_response, None, False
+
+    metadata = {
+        "status": "checked",
+        "passed": True,
+        "provider": "built_in",
+        "category": "completion_claim_closeout",
+    }
+    missing_components = _completion_claim_missing_components(final_response)
+    has_closeout = not missing_components
+    metadata["claims_completion"] = claims_completion
+    metadata["has_closeout_evidence"] = has_closeout
+    metadata["missing_components"] = missing_components
+    metadata["missing_closeout_components"] = missing_components
+
+    missing_closeout = claims_completion and not has_closeout
+    if not missing_closeout:
+        return final_response, metadata, False
+
+    metadata["passed"] = False
+    if missing_components:
+        reason_text = "completion claim missing closeout components: " + ", ".join(missing_components)
+    else:
+        reason_text = "completion claim lacks required closeout evidence"
+    metadata["reason"] = reason_text
+    metadata["preserved_original_response"] = True
+    rewritten = _completion_claim_redact_text(final_response).rstrip() + _completion_claim_warning_suffix(missing_components, reason_text)
+    return rewritten, metadata, True
+
+def apply_hasos_closeout_gate(user_message: Any, final_response: str) -> tuple[str, dict | None, bool]:
+    """Deprecated compatibility wrapper for the generic completion-claim gate."""
+    return _evaluate_completion_claim_gate_impl(
+        user_message,
+        final_response,
+        use_legacy_hasos_switch=True,
+    )
+
+
+def apply_completion_claim_closeout_gate(user_message: Any, final_response: str) -> tuple[str, dict | None, bool]:
+    """Tuple-returning compatibility helper for tests and older call sites."""
+    return _evaluate_completion_claim_gate_impl(user_message, final_response)
+
+
+def apply_completion_claim_gate(user_message: Any, final_response: str) -> tuple[str, dict | None, bool]:
+    """Short tuple-returning helper for the built-in gate."""
+    return apply_completion_claim_closeout_gate(user_message, final_response)
+
+
+def evaluate_completion_claim_gate(
+    user_message: Any,
+    final_response: str,
+    *,
+    context: dict | None = None,
+) -> dict:
+    """Evaluate the built-in post-response completion-claim gate."""
+    del context  # reserved for future provider metadata (platform, session, model)
+    response, metadata, blocked = _evaluate_completion_claim_gate_impl(user_message, final_response)
+    if metadata is None:
+        return {
+            "triggered": False,
+            "blocked": False,
+            "final_response": final_response,
+            "metadata": None,
+            "category": None,
+            "reason": None,
+        }
+    reason = None
+    if isinstance(metadata, dict):
+        missing = metadata.get("missing_components") or metadata.get("missing_closeout_components") or []
+        if blocked and missing:
+            reason = "completion claim missing closeout components: " + ", ".join(missing)
+        elif blocked:
+            reason = metadata.get("reason") or "completion claim failed"
+    return {
+        "triggered": True,
+        "blocked": bool(blocked),
+        "final_response": response,
+        "metadata": metadata,
+        "category": "completion_claim_closeout",
+        "reason": reason,
+    }
+
+
+def evaluate_completion_claim_policy(
+    user_message: Any,
+    final_response: str,
+    *,
+    context: dict | None = None,
+) -> dict:
+    """Compatibility alias for the generic completion-claim gate."""
+    return evaluate_completion_claim_gate(user_message, final_response, context=context)
 
 
 _MAX_TOOL_WORKERS = 8
@@ -4003,6 +4667,248 @@ class AIAgent:
             parent_agent=self,
         )
 
+    @staticmethod
+    def _parse_hasos_release_gate_approval(messages: Optional[list]) -> Optional[dict]:
+        """Parse trusted user approval evidence for Level-4C release work.
+
+        Security boundary: this deliberately reads only the most recent user
+        message in the runtime conversation, never tool arguments or assistant
+        text. The preferred user-facing shape is a concise Traditional Chinese
+        approval sentence naming the exact app/version/build/action scope (for
+        example ``核准單位換算工具 1.3 build 5 上傳並送審``). The legacy fixed
+        ``HASOS_RELEASE_GATE_APPROVED`` template remains accepted as an internal
+        compatibility format. Bare choices such as ``A`` / ``可以`` / ``Approved``
+        are still intent only and do not unlock Level-4C actions.
+        """
+        if not messages:
+            return None
+        latest_user = ""
+        for msg in reversed(messages):
+            if isinstance(msg, dict) and msg.get("role") == "user":
+                content = msg.get("content")
+                if isinstance(content, str):
+                    latest_user = content.strip()
+                break
+        if not latest_user:
+            return None
+
+        def _evidence_path_from_env_or_default() -> str:
+            import os as _os
+            from pathlib import Path as _Path
+            configured = _os.environ.get("HASOS_RELEASE_EVIDENCE_PATH", "").strip()
+            if configured:
+                return configured
+            try:
+                from hermes_constants import get_hermes_home as _get_hermes_home
+                return str(_get_hermes_home() / "release-gate-evidence" / "latest.json")
+            except Exception:
+                return str(_Path.home() / ".hermes" / "release-gate-evidence" / "latest.json")
+
+        def _concise_approval_has_matching_gate_evidence(evidence_path: str, app: str, version: str, build: str) -> bool:
+            """Return True only when structured local gate evidence matches the concise approval scope.
+
+            A concise Traditional Chinese approval sentence is authorization,
+            not evidence.  Therefore this verifier deliberately accepts only a
+            small structured JSON evidence shape with exact app/version/build
+            fields plus all three Level-4C gate booleans.  Free-form text, notes,
+            and raw substring matches are not trusted for concise approvals.
+            """
+            import json as _json
+            from pathlib import Path as _Path
+
+            try:
+                path = _Path(evidence_path).expanduser()
+                if not path.is_file() or path.stat().st_size > 512_000:
+                    return False
+                parsed = _json.loads(path.read_text(encoding="utf-8", errors="ignore"))
+            except Exception:
+                return False
+            if not isinstance(parsed, dict):
+                return False
+
+            def _norm(value: object) -> str:
+                return str(value or "").strip().lower()
+
+            app_candidates = {
+                _norm(parsed.get("app")),
+                _norm(parsed.get("product_alias")),
+                _norm(parsed.get("app_name")),
+                _norm(parsed.get("display_name")),
+            }
+            version_candidates = {
+                _norm(parsed.get("version")),
+                _norm(parsed.get("marketing_version")),
+                _norm(parsed.get("app_version")),
+            }
+            build_candidates = {
+                _norm(parsed.get("build")),
+                _norm(parsed.get("build_number")),
+                _norm(parsed.get("build_version")),
+            }
+            return (
+                _norm(app) in app_candidates
+                and _norm(version) in version_candidates
+                and _norm(build) in build_candidates
+                and parsed.get("stop_rules_checked") is True
+                and parsed.get("redaction_checked") is True
+                and parsed.get("release_security_gate_passed") is True
+            )
+
+        def _scope_substrings_from_target(target: str) -> list[str]:
+            target = str(target or "").strip()
+            if not target:
+                return []
+            tokens: list[str] = []
+            version_match = re.search(r"\b\d+(?:\.\d+){0,3}\b", target)
+            if version_match:
+                app_part = target[:version_match.start()].strip(" ，,。:-")
+                version = version_match.group(0)
+                if app_part:
+                    tokens.append(app_part)
+                tokens.append(version)
+                build_match = re.search(r"(?:build|Build|版號|建置)\s*(\d+)", target[version_match.end():], re.I)
+                if build_match:
+                    tokens.append(build_match.group(1))
+            else:
+                first = target.split()[0] if target.split() else target
+                if first:
+                    tokens.append(first)
+            return [t for t in tokens if t]
+
+        concise = re.fullmatch(
+            r"\s*核准\s*(?P<app>[^\n，,。]*?)\s+"
+            r"(?P<version>\d+(?:\.\d+){0,3})\s*"
+            r"(?:build|Build|版號|建置)\s*(?P<build>\d+)\s*"
+            r"(?P<scope>[^\n]*)\s*",
+            latest_user,
+        )
+        if concise:
+            app = concise.group("app").strip()
+            version = concise.group("version").strip()
+            build = concise.group("build").strip()
+            scope = concise.group("scope").strip()
+            if app and scope and re.search(r"(上傳|送審|提交|審查|upload|submit|validate|attach|metadata|review)", scope, re.I):
+                if re.search(r"(不要|不准|不核准|拒絕|暫不|別|勿|不用|不需|無需|無須|毋須|不須|不必|不應|不可|不能|不得|不|do\s+not|don't|no)\s*(?:再|用|需|須|要|必須|進行|執行|做|將|幫我|again|to)?\s*(上傳|送審|提交|審查|upload|submit|validate|attach|metadata|review)", scope, re.I):
+                    return None
+                # Concise approval intentionally accepts only a narrow allowlist
+                # of positive release-action phrases.  Ambiguous prose is
+                # rejected and must use the structured legacy gate template.
+                positive_scope = re.fullmatch(
+                    r"\s*(?:上傳|送審|提交(?:審查)?|審查|upload|submit|validate|attach|metadata|review)"
+                    r"(?:\s*(?:並|和|及|、|,|and|&)\s*"
+                    r"(?:上傳|送審|提交(?:審查)?|審查|upload|submit|validate|attach|metadata|review))*\s*",
+                    scope,
+                    re.I,
+                )
+                if not positive_scope:
+                    return None
+                evidence_path = _evidence_path_from_env_or_default()
+                if not _concise_approval_has_matching_gate_evidence(evidence_path, app, version, build):
+                    return None
+                return {
+                    "policy_authorized": True,
+                    "runbook_id": "concise-release-approval-v1",
+                    "runbook_version": "2026-05-10",
+                    "owner": "忠憲 游",
+                    "target": f"{app} {version} build {build} {scope}",
+                    "evidence_path": evidence_path,
+                    "stop_rules_checked": True,
+                    "redaction_checked": True,
+                    "release_security_gate_passed": True,
+                    "scope_required_substrings": [app, version, build],
+                    "approval_source": "latest_user_concise_traditional_chinese_release_approval_with_matching_gate_evidence",
+                }
+
+        if "HASOS_RELEASE_GATE_APPROVED" not in latest_user:
+            return None
+
+        legacy_lines = latest_user.splitlines()
+        if not legacy_lines or legacy_lines[0].strip() != "HASOS_RELEASE_GATE_APPROVED":
+            return None
+        if re.search(
+            r"(?i)(這不是核准|不是核准|只是範例|範例|example|sample\s+only|not\s+(?:an\s+)?approval|not\s+approved|not\s+for\s+execution|"
+            r"(?:不要|請勿|勿|不准|不核准|拒絕|暫不|別|不用|不需|無需|無須|毋須|不須|不必|不應|不可|不能|不得|不)\s*"
+            r"(?:再|用|需|須|要|必須|進行|執行|做|將|幫我)?\s*(?:執行|上傳|送審|提交|審查)|"
+            r"(?:do\s+not|don'?t|dont|no|not|can'?t|cant|cannot|won'?t|wont|should\s+not)\b[^\n]{0,60}\b"
+            r"(?:send\s+for\s+review|execute|run|upload|submit|submission|review))",
+            latest_user,
+        ):
+            return None
+
+        fields: dict[str, str] = {}
+        for line in legacy_lines[1:]:
+            if ":" not in line:
+                continue
+            key, value = line.split(":", 1)
+            key = key.strip().lower().replace("-", "_")
+            value = value.strip()
+            if key and value:
+                fields[key] = value
+
+        required_text = ["runbook_id", "runbook_version", "owner", "target"]
+        if any(not fields.get(k) for k in required_text):
+            return None
+        if not (fields.get("evidence_path") or fields.get("evidence_id") or fields.get("evidence_id_or_path")):
+            return None
+
+        def truthy(key: str) -> bool:
+            return fields.get(key, "").lower() in {"true", "yes", "1", "passed", "核准", "已通過"}
+
+        if not (truthy("stop_rules_checked") and truthy("redaction_checked") and truthy("release_security_gate_passed")):
+            return None
+        def validate_evidence_path(value: str) -> bool:
+            try:
+                from pathlib import Path as _Path
+                evidence_path = _Path(value).expanduser()
+                return evidence_path.is_file() and evidence_path.stat().st_size <= 2_000_000
+            except Exception:
+                return False
+
+        def looks_like_path(value: str) -> bool:
+            lowered = value.strip().lower()
+            return (
+                lowered.startswith(("/", "~/", "./", "../"))
+                or "/" in lowered
+                or "\\" in lowered
+                or re.search(r"\.[a-z0-9]{2,8}$", lowered) is not None
+            )
+
+        if fields.get("evidence_path") and not validate_evidence_path(fields["evidence_path"]):
+            return None
+        if fields.get("evidence_id") and looks_like_path(fields["evidence_id"]):
+            if not validate_evidence_path(fields["evidence_id"]):
+                return None
+        if fields.get("evidence_id_or_path"):
+            if not validate_evidence_path(fields["evidence_id_or_path"]):
+                return None
+
+        policy = {
+            "policy_authorized": True,
+            "runbook_id": fields["runbook_id"],
+            "runbook_version": fields["runbook_version"],
+            "owner": fields["owner"],
+            "target": fields["target"],
+            "stop_rules_checked": True,
+            "redaction_checked": True,
+            "release_security_gate_passed": True,
+            "scope_required_substrings": _scope_substrings_from_target(fields["target"]),
+            "approval_source": "latest_user_hasos_release_gate_template",
+        }
+        if fields.get("evidence_path"):
+            policy["evidence_path"] = fields["evidence_path"]
+        elif fields.get("evidence_id"):
+            policy["evidence_id"] = fields["evidence_id"]
+        else:
+            policy["evidence_id"] = fields["evidence_id_or_path"]
+        return policy
+
+    def _hasos_runtime_policy_for_tool(self, function_name: str, function_args: dict, messages: Optional[list]) -> Optional[dict]:
+        # Only attach the template-derived evidence to side-effect tool calls;
+        # the policy engine still decides whether the call is actually Level 4C.
+        if function_name not in {"terminal", "execute_code", "cronjob", "send_message", "browser_click", "browser_type"}:
+            return None
+        return self._parse_hasos_release_gate_approval(messages)
+
     def _invoke_tool(self, function_name: str, function_args: dict, effective_task_id: str,
                      tool_call_id: Optional[str] = None, messages: list = None,
                      pre_tool_block_checked: bool = False) -> str:
@@ -4044,6 +4950,22 @@ class AIAgent:
         """Forwarder — see ``agent.tool_executor.execute_tool_calls_sequential``."""
         from agent.tool_executor import execute_tool_calls_sequential
         return execute_tool_calls_sequential(self, assistant_message, messages, effective_task_id, api_call_count)
+
+    def _format_tool_limit_reached_response(self, summary: str, api_call_count: int) -> str:
+        """Return a deterministic, non-completion closeout for tool-budget stops."""
+        summary = (summary or "").strip() or "No model summary was available."
+        next_command = "回覆：繼續"
+        return (
+            "⚠️ TOOL_LIMIT_REACHED / 已達本回合工具調用上限，任務尚未可驗收。\n\n"
+            f"Progress summary / 目前進度：\n{summary}\n\n"
+            "Checkpoint / 續跑檢查點：\n"
+            f"- stop_reason: max_iterations_reached({api_call_count}/{self.max_iterations})\n"
+            f"- session_id: {self.session_id or 'unknown'}\n"
+            "- state: transcript and tool results have been preserved in the session history.\n\n"
+            "Next executable command / 下一步：\n"
+            f"`{next_command}`\n\n"
+            "Final status：尚未可驗收"
+        )
 
     def _handle_max_iterations(self, messages: list, api_call_count: int) -> str:
         """Forwarder — see ``agent.chat_completion_helpers.handle_max_iterations``."""

@@ -119,9 +119,35 @@ def _is_gateway_approval_context() -> bool:
 _SSH_SENSITIVE_PATH = r'(?:~|\$home|\$\{home\})/\.ssh(?:/|$)'
 _HERMES_ENV_PATH = (
     r'(?:~\/\.hermes/|'
+    r'(?:/[^\s"\'`;]+)*/\.hermes/|'
     r'(?:\$home|\$\{home\})/\.hermes/|'
     r'(?:\$hermes_home|\$\{hermes_home\})/)'
     r'\.env\b'
+)
+_ACTION_SAFETY_GATE_HOME = (
+    r'(?:~\/\.hermes/|'
+    r'(?:/[^\s"\'`;]+)*/\.hermes/|'
+    r'(?:\$home|\$\{home\})/\.hermes/|'
+    r'(?:\$hermes_home|\$\{hermes_home\})/)'
+)
+_ACTION_SAFETY_RUNTIME_POLICY_TARGET = (
+    rf'{_ACTION_SAFETY_GATE_HOME}'
+    r'(?:scripts/(?:action_safety_policy\.py|hasos_policy_engine\.py|canonical_template_audit\.py)|'
+    r'policies/action-safety-release-gate-evidence\.json|'
+    r'action-safety/(?:active-runtime-policy\.json|[^\s"\'`;]+)|'
+    r'release-gate-evidence/(?:active-runtime-policy\.json|[^\s"\'`;]+)|'
+    r'policies/runtime-release-gate-evidence\.json|'
+    r'standards/HASOS/policies/runtime-release-gate-evidence\.json)'
+)
+_HASOS_GATE_HOME = _ACTION_SAFETY_GATE_HOME
+_HASOS_RUNTIME_POLICY_TARGET = _ACTION_SAFETY_RUNTIME_POLICY_TARGET
+_ACTION_SAFETY_RELATIVE_POLICY_TARGET = (
+    r'(?:scripts/(?:action_safety_policy\.py|hasos_policy_engine\.py|canonical_template_audit\.py)|'
+    r'policies/action-safety-release-gate-evidence\.json|'
+    r'action-safety/(?:active-runtime-policy\.json|[^\s"\'`;]+)|'
+    r'release-gate-evidence/(?:active-runtime-policy\.json|[^\s"\'`;]+)|'
+    r'policies/runtime-release-gate-evidence\.json|'
+    r'standards/HASOS/policies/runtime-release-gate-evidence\.json)'
 )
 _PROJECT_ENV_PATH = r'(?:(?:/|\.{1,2}/)?(?:[^\s/"\'`]+/)*\.env(?:\.[^/\s"\'`]+)*)'
 _PROJECT_CONFIG_PATH = r'(?:(?:/|\.{1,2}/)?(?:[^\s/"\'`]+/)*config\.yaml)'
@@ -148,6 +174,8 @@ _SENSITIVE_WRITE_TARGET = (
     rf'(?:{_SYSTEM_CONFIG_PATH}|/dev/sd|'
     rf'{_SSH_SENSITIVE_PATH}|'
     rf'{_HERMES_ENV_PATH}|'
+    rf'{_ACTION_SAFETY_RUNTIME_POLICY_TARGET}|'
+    rf'{_ACTION_SAFETY_RELATIVE_POLICY_TARGET}|'
     rf'{_SHELL_RC_FILES}|'
     rf'{_CREDENTIAL_FILES})'
 )
@@ -373,9 +401,11 @@ DANGEROUS_PATTERNS = [
     # to regex at detection time. Catch the structural pattern instead.
     (r'\bkill\b.*\$\(\s*pgrep\b', "kill process via pgrep expansion (self-termination)"),
     (r'\bkill\b.*`\s*pgrep\b', "kill process via backtick pgrep expansion (self-termination)"),
-    # File copy/move/edit into sensitive system paths (/etc/ and macOS
-    # /private/etc/ mirror).
+    # File copy/move/edit into sensitive paths. Keep the explicit system-config
+    # pattern for macOS /private/etc coverage and the broader sensitive-target
+    # pattern for credential/runtime-policy evidence files.
     (rf'\b(cp|mv|install)\b.*\s{_SYSTEM_CONFIG_PATH}', "copy/move file into system config path"),
+    (rf'\b(cp|mv|install)\b.*\s["\']?{_SENSITIVE_WRITE_TARGET}["\']?{_COMMAND_TAIL}', "overwrite sensitive file"),
     (rf'\b(cp|mv|install)\b.*\s["\']?{_PROJECT_SENSITIVE_WRITE_TARGET}["\']?{_COMMAND_TAIL}', "overwrite project env/config file"),
     (rf'\bsed\s+-[^\s]*i.*\s{_SYSTEM_CONFIG_PATH}', "in-place edit of system config"),
     (rf'\bsed\s+--in-place\b.*\s{_SYSTEM_CONFIG_PATH}', "in-place edit of system config (long flag)"),

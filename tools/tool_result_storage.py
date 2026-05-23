@@ -26,6 +26,7 @@ import logging
 import os
 import shlex
 import uuid
+from typing import Any
 
 from tools.budget_config import (
     DEFAULT_PREVIEW_SIZE_CHARS,
@@ -39,6 +40,31 @@ PERSISTED_OUTPUT_CLOSING_TAG = "</persisted-output>"
 STORAGE_DIR = "/tmp/hermes-results"
 HEREDOC_MARKER = "HERMES_PERSIST_EOF"
 _BUDGET_TOOL_NAME = "__budget_enforcement__"
+
+
+def _content_size_for_budget(content: Any) -> int:
+    """Return an approximate char budget for tool-result content."""
+    if isinstance(content, str):
+        return len(content)
+    if isinstance(content, list):
+        total = 0
+        for item in content:
+            if isinstance(item, str):
+                total += len(item)
+            elif isinstance(item, dict):
+                text = item.get("text")
+                if isinstance(text, str):
+                    total += len(text)
+                else:
+                    total += len(str(item))
+            else:
+                total += len(str(item))
+        return total
+    return len(str(content or ""))
+
+
+def _is_persisted_content(content: Any) -> bool:
+    return isinstance(content, str) and PERSISTED_OUTPUT_TAG in content
 
 
 def _resolve_storage_dir(env) -> str:
@@ -195,9 +221,9 @@ def enforce_turn_budget(
     total_size = 0
     for i, msg in enumerate(tool_messages):
         content = msg.get("content", "")
-        size = len(content)
+        size = _content_size_for_budget(content)
         total_size += size
-        if PERSISTED_OUTPUT_TAG not in content:
+        if isinstance(content, str) and not _is_persisted_content(content):
             candidates.append((i, size))
 
     if total_size <= config.turn_budget:

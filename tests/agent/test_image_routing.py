@@ -60,6 +60,36 @@ class TestExplicitAuxVisionOverride:
         cfg = {"auxiliary": {"vision": {"provider": "openrouter", "model": ""}}}
         assert _explicit_aux_vision_override(cfg) is True
 
+    def test_matching_main_model_without_custom_transport_is_not_explicit(self):
+        cfg = {"auxiliary": {"vision": {"provider": "openai-codex", "model": "gpt-5.5"}}}
+        assert (
+            _explicit_aux_vision_override(
+                cfg,
+                active_provider="openai-codex",
+                active_model="gpt-5.5",
+            )
+            is False
+        )
+
+    def test_matching_main_model_with_custom_transport_stays_explicit(self):
+        cfg = {
+            "auxiliary": {
+                "vision": {
+                    "provider": "openai-codex",
+                    "model": "gpt-5.5",
+                    "base_url": "https://custom.example/v1",
+                }
+            }
+        }
+        assert (
+            _explicit_aux_vision_override(
+                cfg,
+                active_provider="openai-codex",
+                active_model="gpt-5.5",
+            )
+            is True
+        )
+
     def test_model_set_is_explicit(self):
         cfg = {"auxiliary": {"vision": {"provider": "auto", "model": "google/gemini-2.5-flash"}}}
         assert _explicit_aux_vision_override(cfg) is True
@@ -102,6 +132,11 @@ class TestDecideImageInputMode:
         cfg = {"auxiliary": {"vision": {"provider": "openrouter", "model": "google/gemini-2.5-flash"}}}
         with patch("agent.image_routing._lookup_supports_vision", return_value=True):
             assert decide_image_input_mode("anthropic", "claude-sonnet-4", cfg) == "text"
+
+    def test_auto_uses_native_when_aux_vision_matches_main_model(self):
+        cfg = {"auxiliary": {"vision": {"provider": "openai-codex", "model": "gpt-5.5"}}}
+        with patch("agent.image_routing._lookup_supports_vision", return_value=True):
+            assert decide_image_input_mode("openai-codex", "gpt-5.5", cfg) == "native"
 
     def test_none_config_is_auto(self):
         with patch("agent.image_routing._lookup_supports_vision", return_value=True):

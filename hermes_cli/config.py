@@ -539,6 +539,13 @@ DEFAULT_CONFIG = {
         # (force on/off for all models), or a list of model-name substrings
         # to match (e.g. ["gpt", "codex", "gemini", "qwen"]).
         "tool_use_enforcement": "auto",
+        # Built-in generic gate for final completion claims on governed or
+        # high-risk work. Set HERMES_COMPLETION_CLAIM_GATE=0 to bypass at
+        # runtime. Legacy local switches are not official gate controls.
+        "completion_claim_gate": {
+            "enabled": True,
+            "mode": "risk_sensitive",
+        },
         # Staged inactivity warning: send a warning to the user at this
         # threshold before escalating to a full timeout.  The warning fires
         # once per run and does not interrupt the agent.  0 = disable warning.

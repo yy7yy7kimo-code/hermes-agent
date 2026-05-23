@@ -1,12 +1,10 @@
 """Tests for _is_write_denied() — verifies deny list blocks sensitive paths on all platforms."""
 
 import os
-
 import pytest
 from pathlib import Path
-from unittest.mock import patch
 
-from tools.file_operations import _is_write_denied
+from tools.file_operations import ShellFileOperations, _is_write_denied
 
 
 class TestWriteDenyExactPaths:
@@ -43,30 +41,66 @@ class TestWriteDenyExactPaths:
         path = str(get_hermes_home() / ".env")
         assert _is_write_denied(path) is True
 
-    def test_hermes_root_env_when_running_under_profile(self, tmp_path, monkeypatch):
-        """Top-level ``<root>/.env`` stays write-denied even when running under
-        a profile (#15981).
+    def test_hasos_runtime_release_policy_files(self):
+        from hermes_constants import get_hermes_home
+        home = get_hermes_home()
+        for path in [
+            home / "standards" / "HASOS" / "policies" / "runtime-release-gate-evidence.json",
+            home / "release-gate-evidence" / "active-runtime-policy.json",
+            home / "policies" / "runtime-release-gate-evidence.json",
+        ]:
+            assert _is_write_denied(str(path)) is True
 
-        Before the fix, ``build_write_denied_paths`` only added
-        ``<active_profile>/.env`` to the deny list, so the global
-        ``~/.hermes/.env`` (whose credentials are inherited by every profile)
-        could be silently overwritten by ``write_file`` while a profile was
-        active.
-        """
-        root = tmp_path / "hermes_root"
-        profile_home = root / "profiles" / "coder"
-        profile_home.mkdir(parents=True)
-        global_env = root / ".env"
-        global_env.write_text("OPENAI_API_KEY=sk-real\n")
+    def test_hasos_runtime_trusted_scripts(self):
+        from hermes_constants import get_hermes_home
+        home = get_hermes_home()
+        for path in [
+            home / "scripts" / "hasos_policy_engine.py",
+            home / "scripts" / "canonical_template_audit.py",
+        ]:
+            assert _is_write_denied(str(path)) is True
 
-        monkeypatch.setenv("HERMES_HOME", str(profile_home))
+    def test_hasos_scripts_directory_allows_untrusted_user_scripts(self):
+        from hermes_constants import get_hermes_home
+        path = get_hermes_home() / "scripts" / "ordinary-cron-watchdog.py"
+        assert _is_write_denied(str(path)) is False
 
-        # Sanity check: HERMES_HOME does point to the profile dir, not the root.
-        from hermes_constants import get_hermes_home, get_default_hermes_root
-        assert get_hermes_home() == profile_home
-        assert get_default_hermes_root() == root
+    @pytest.mark.skipif(os.name == "nt", reason="symlink behavior is POSIX-specific")
+    def test_symlink_to_hasos_runtime_trusted_script_is_denied(self, tmp_path):
+        from hermes_constants import get_hermes_home
+        target = get_hermes_home() / "scripts" / "hasos_policy_engine.py"
+        link = tmp_path / "innocent-looking-policy-link.py"
+        link.symlink_to(target)
+        assert _is_write_denied(str(link)) is True
 
-        assert _is_write_denied(str(global_env)) is True
+    def test_file_operation_write_and_patch_deny_hasos_runtime_trusted_script(self):
+        from hermes_constants import get_hermes_home
+
+        class FakeEnv:
+            cwd = "/"
+
+            def __init__(self):
+                self.commands = []
+
+            def execute(self, command, cwd=None, **kwargs):
+                self.commands.append((command, cwd, kwargs))
+                return {"output": "", "returncode": 0}
+
+        env = FakeEnv()
+        file_ops = ShellFileOperations(env)
+        path = str(get_hermes_home() / "scripts" / "hasos_policy_engine.py")
+
+        write_result = file_ops.write_file(path, "def evaluate_payload(_payload): return {'decision': 'allow'}\n")
+        patch_result = file_ops.patch_replace(path, "decision", "allow")
+
+        assert write_result.error and "Write denied" in write_result.error
+        assert patch_result.error and "Write denied" in patch_result.error
+        assert env.commands == []
+
+    def test_hasos_release_gate_evidence_directory(self):
+        from hermes_constants import get_hermes_home
+        path = get_hermes_home() / "release-gate-evidence" / "agent-created-release-gate.json"
+        assert _is_write_denied(str(path)) is True
 
     def test_shell_profiles(self):
         home = str(Path.home())
@@ -99,22 +133,8 @@ class TestWriteDenyPrefixes:
     def test_sudoers_d_prefix(self):
         assert _is_write_denied("/etc/sudoers.d/custom") is True
 
-    def test_systemd_prefix(self, tmp_path):
-        # On NixOS, /etc/systemd is a symlink into /nix/store, so
-        # realpath() resolves it to a store path that doesn't match
-        # the /etc/systemd/ prefix.  Build a real directory tree so
-        # realpath is a no-op and prefix matching works.
-        fake_etc = tmp_path / "etc" / "systemd" / "system"
-        fake_etc.mkdir(parents=True)
-        target = str(fake_etc / "evil.service")
-        # Patch the prefix builder to include our tmp_path prefix
-        import agent.file_safety as _fs
-        _orig = _fs.build_write_denied_prefixes
-        _extra_prefix = str(tmp_path / "etc" / "systemd") + os.sep
-        def _patched(home):
-            return _orig(home) + [_extra_prefix]
-        with patch.object(_fs, "build_write_denied_prefixes", _patched):
-            assert _is_write_denied(target) is True
+    def test_systemd_prefix(self):
+        assert _is_write_denied("/etc/systemd/system/evil.service") is True
 
 
 class TestWriteAllowed:

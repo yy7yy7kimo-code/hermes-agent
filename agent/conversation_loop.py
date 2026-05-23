@@ -3888,6 +3888,7 @@ def run_conversation(
                 messages.append({"role": "assistant", "content": final_response})
                 break
     
+    _tool_limit_reached = False
     if final_response is None and (
         api_call_count >= agent.max_iterations
         or agent.iteration_budget.remaining <= 0
@@ -3905,7 +3906,17 @@ def run_conversation(
                 f"\n⚠️  Iteration budget exhausted ({api_call_count}/{agent.max_iterations}) "
                 "— requesting summary..."
             )
-        final_response = agent._handle_max_iterations(messages, api_call_count)
+        _tool_limit_reached = True
+        _summary_response = agent._handle_max_iterations(messages, api_call_count)
+        final_response = agent._format_tool_limit_reached_response(_summary_response, api_call_count)
+        if messages and isinstance(messages[-1], dict) and messages[-1].get("role") == "assistant":
+            messages[-1]["content"] = final_response
+        else:
+            # Summary fallback/exception paths can return text without
+            # appending an assistant message. Always persist the deterministic
+            # checkpoint so resume does not see a dangling synthetic user
+            # summary request or consecutive user turns.
+            messages.append({"role": "assistant", "content": final_response})
 
         # If running as a kanban worker, block the task so the dispatcher
         # knows the worker could not complete (rather than treating it as a
@@ -3941,12 +3952,79 @@ def run_conversation(
                     exc_info=True,
                 )
 
-    # Determine if conversation completed successfully
-    completed = (
-        final_response is not None
-        and api_call_count < agent.max_iterations
-        and not failed
-    )
+    # File-mutation verifier footer.
+    # If one or more ``write_file`` / ``patch`` calls failed during this
+    # turn and were never superseded by a successful write to the same
+    # path, append an advisory footer to the assistant response.  This
+    # catches the specific case — reported by Ben Eng (#15524-adjacent)
+    # — where a model issues a batch of parallel patches, half of them
+    # fail with "Could not find old_string", and the model summarises
+    # the turn claiming every file was edited.  The user then has to
+    # manually run ``git status`` to catch the lie.  With this footer
+    # the truth is surfaced on every turn, so over-claiming is
+    # structurally impossible past the model.
+    #
+    # Gate: only applied when a real text response exists for this
+    # turn and the user didn't interrupt.  Empty/interrupted turns
+    # already have other surface text that shouldn't be augmented.
+    if final_response and not interrupted:
+        try:
+            _failed = getattr(agent, "_turn_failed_file_mutations", None) or {}
+            if _failed and agent._file_mutation_verifier_enabled():
+                footer = agent._format_file_mutation_failure_footer(_failed)
+                if footer:
+                    final_response = final_response.rstrip() + "\n\n" + footer
+                    for _msg in reversed(messages):
+                        if isinstance(_msg, dict) and _msg.get("role") == "assistant" and not _msg.get("tool_calls"):
+                            _msg["content"] = final_response
+                            break
+        except Exception as _ver_err:
+            logger.debug("file-mutation verifier footer failed: %s", _ver_err)
+
+    # Plugin hook: transform_llm_output
+    # Fired once per turn after the tool-calling loop completes.
+    # Plugins can transform the LLM's output text before it's returned. Final
+    # safety gates must see the exact text that can be returned to callers.
+    if final_response and not interrupted and not _tool_limit_reached:
+        try:
+            from hermes_cli.plugins import invoke_hook as _invoke_hook
+            _transform_results = _invoke_hook(
+                "transform_llm_output",
+                response_text=final_response,
+                session_id=agent.session_id or "",
+                model=agent.model,
+                platform=getattr(agent, "platform", None) or "",
+            )
+            for _hook_result in _transform_results:
+                if isinstance(_hook_result, str) and _hook_result:
+                    final_response = _hook_result
+                    for _msg in reversed(messages):
+                        if isinstance(_msg, dict) and _msg.get("role") == "assistant" and not _msg.get("tool_calls"):
+                            _msg["content"] = final_response
+                            break
+                    break  # First non-empty string wins
+        except Exception as exc:
+            logger.warning("transform_llm_output hook failed: %s", exc)
+
+    completed = final_response is not None and not interrupted and not _tool_limit_reached
+
+    completion_claim_gate = None
+    completion_claim_gate_blocked = False
+    if final_response is not None and not interrupted and not _tool_limit_reached:
+        gated_response, completion_claim_gate, completion_claim_gate_blocked = _ra().apply_completion_claim_gate(
+            original_user_message,
+            final_response,
+        )
+        if gated_response != final_response:
+            final_response = gated_response
+            completed = False
+            _turn_exit_reason = f"completion_claim_gate_blocked({_turn_exit_reason})"
+            for _msg in reversed(messages):
+                if isinstance(_msg, dict) and _msg.get("role") == "assistant" and not _msg.get("tool_calls"):
+                    _msg["content"] = final_response
+                    break
+        elif completion_claim_gate is not None:
+            _turn_exit_reason = f"completion_claim_gate_passed({_turn_exit_reason})"
 
     # Save trajectory if enabled.  ``user_message`` may be a multimodal
     # list of parts; the trajectory format wants a plain string.
@@ -4006,52 +4084,6 @@ def run_conversation(
     else:
         logger.info(_diag_msg, *_diag_args)
 
-    # File-mutation verifier footer.
-    # If one or more ``write_file`` / ``patch`` calls failed during this
-    # turn and were never superseded by a successful write to the same
-    # path, append an advisory footer to the assistant response.  This
-    # catches the specific case — reported by Ben Eng (#15524-adjacent)
-    # — where a model issues a batch of parallel patches, half of them
-    # fail with "Could not find old_string", and the model summarises
-    # the turn claiming every file was edited.  The user then has to
-    # manually run ``git status`` to catch the lie.  With this footer
-    # the truth is surfaced on every turn, so over-claiming is
-    # structurally impossible past the model.
-    #
-    # Gate: only applied when a real text response exists for this
-    # turn and the user didn't interrupt.  Empty/interrupted turns
-    # already have other surface text that shouldn't be augmented.
-    if final_response and not interrupted:
-        try:
-            _failed = getattr(agent, "_turn_failed_file_mutations", None) or {}
-            if _failed and agent._file_mutation_verifier_enabled():
-                footer = agent._format_file_mutation_failure_footer(_failed)
-                if footer:
-                    final_response = final_response.rstrip() + "\n\n" + footer
-        except Exception as _ver_err:
-            logger.debug("file-mutation verifier footer failed: %s", _ver_err)
-
-    # Plugin hook: transform_llm_output
-    # Fired once per turn after the tool-calling loop completes.
-    # Plugins can transform the LLM's output text before it's returned.
-    # First hook to return a string wins; None/empty return leaves text unchanged.
-    if final_response and not interrupted:
-        try:
-            from hermes_cli.plugins import invoke_hook as _invoke_hook
-            _transform_results = _invoke_hook(
-                "transform_llm_output",
-                response_text=final_response,
-                session_id=agent.session_id or "",
-                model=agent.model,
-                platform=getattr(agent, "platform", None) or "",
-            )
-            for _hook_result in _transform_results:
-                if isinstance(_hook_result, str) and _hook_result:
-                    final_response = _hook_result
-                    break  # First non-empty string wins
-        except Exception as exc:
-            logger.warning("transform_llm_output hook failed: %s", exc)
-
     # Plugin hook: post_llm_call
     # Fired once per turn after the tool-calling loop completes.
     # Plugins can use this to persist conversation data (e.g. sync
@@ -4097,6 +4129,7 @@ def run_conversation(
         "completed": completed,
         "turn_exit_reason": _turn_exit_reason,
         "failed": failed,
+        "tool_limit_reached": _tool_limit_reached,
         "partial": False,  # True only when stopped due to invalid tool calls
         "interrupted": interrupted,
         "response_previewed": getattr(agent, "_response_was_previewed", False),
@@ -4118,6 +4151,9 @@ def run_conversation(
     }
     if agent._tool_guardrail_halt_decision is not None:
         result["guardrail"] = agent._tool_guardrail_halt_decision.to_metadata()
+    if completion_claim_gate is not None:
+        result["completion_claim_gate"] = completion_claim_gate
+        result["completion_claim_gate_blocked"] = completion_claim_gate_blocked
     # If a /steer landed after the final assistant turn (no more tool
     # batches to drain into), hand it back to the caller so it can be
     # delivered as the next user turn instead of being silently lost.

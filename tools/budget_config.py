@@ -14,9 +14,25 @@ PINNED_THRESHOLDS: Dict[str, float] = {
 
 # Defaults matching the current hardcoded values in tool_result_storage.py.
 # Kept here as the single source of truth; tool_result_storage.py imports these.
-DEFAULT_RESULT_SIZE_CHARS: int = 100_000
-DEFAULT_TURN_BUDGET_CHARS: int = 200_000
-DEFAULT_PREVIEW_SIZE_CHARS: int = 1_500
+DEFAULT_RESULT_SIZE_CHARS: int = 60_000
+DEFAULT_TURN_BUDGET_CHARS: int = 120_000
+DEFAULT_PREVIEW_SIZE_CHARS: int = 2_000
+
+# High-volume tools should spill earlier than generic tools. These outputs are
+# usually logs, snapshots, search dumps, or vision prose that remain recoverable
+# from persisted output, but are expensive if kept inline for the rest of a
+# long gateway session.
+DEFAULT_TOOL_THRESHOLDS: Dict[str, int] = {
+    "terminal": 40_000,
+    "execute_code": 40_000,
+    "browser_snapshot": 30_000,
+    "browser_vision": 30_000,
+    "vision_analyze": 30_000,
+    "web_extract": 40_000,
+    "web_search": 40_000,
+    "search_files": 40_000,
+    "session_search": 30_000,
+}
 
 
 @dataclass(frozen=True)
@@ -32,7 +48,9 @@ class BudgetConfig:
     default_result_size: int = DEFAULT_RESULT_SIZE_CHARS
     turn_budget: int = DEFAULT_TURN_BUDGET_CHARS
     preview_size: int = DEFAULT_PREVIEW_SIZE_CHARS
-    tool_overrides: Dict[str, int] = field(default_factory=dict)
+    tool_overrides: Dict[str, int] = field(
+        default_factory=lambda: dict(DEFAULT_TOOL_THRESHOLDS)
+    )
 
     def resolve_threshold(self, tool_name: str) -> int | float:
         """Resolve the persistence threshold for a tool.
@@ -47,5 +65,5 @@ class BudgetConfig:
         return registry.get_max_result_size(tool_name, default=self.default_result_size)
 
 
-# Default config -- matches current hardcoded behavior exactly.
+# Default config for insertion-time trimming.
 DEFAULT_BUDGET = BudgetConfig()

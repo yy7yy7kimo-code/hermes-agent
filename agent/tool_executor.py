@@ -752,6 +752,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                     session_id=agent.session_id or "",
                     enabled_tools=list(agent.valid_tool_names) if agent.valid_tool_names else None,
                     skip_pre_tool_call_hook=True,
+                    runtime_policy_context=agent._hasos_runtime_policy_for_tool(function_name, function_args, messages),
                 )
                 _spinner_result = function_result
             except Exception as tool_error:
@@ -772,6 +773,7 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                     session_id=agent.session_id or "",
                     enabled_tools=list(agent.valid_tool_names) if agent.valid_tool_names else None,
                     skip_pre_tool_call_hook=True,
+                    runtime_policy_context=agent._hasos_runtime_policy_for_tool(function_name, function_args, messages),
                 )
             except Exception as tool_error:
                 function_result = f"Error executing tool '{function_name}': {tool_error}"

@@ -36,8 +36,6 @@ from toolsets import resolve_toolset, validate_toolset
 
 logger = logging.getLogger(__name__)
 _ACTION_SAFETY_POLICY_ENGINE_CACHE: Tuple[Optional[Path], Any, Optional[float]] = (None, None, None)
-# Deprecated compatibility alias; do not use for new code.
-_HASOS_POLICY_ENGINE_CACHE = _ACTION_SAFETY_POLICY_ENGINE_CACHE
 
 
 # =============================================================================
@@ -502,27 +500,23 @@ _READ_SEARCH_TOOLS = {"read_file", "search_files"}
 
 
 def _load_action_safety_policy_engine() -> Any:
-    """Best-effort optional load of the generic action-safety policy engine.
+    """Best-effort optional load of the action-safety policy engine.
 
     The source-level gate must never make tool dispatch crash when a user does
     not have a local policy script installed, so import failures are debug-only
-    and fail open. Official code uses the bundled generic engine; the legacy
-    local HASOS script path is accepted only as a migration fallback.
+    and fail open.
     """
-    global _ACTION_SAFETY_POLICY_ENGINE_CACHE, _HASOS_POLICY_ENGINE_CACHE
+    global _ACTION_SAFETY_POLICY_ENGINE_CACHE
     try:
         from hermes_constants import get_hermes_home
 
         external_path = get_hermes_home() / "scripts" / "action_safety_policy.py"
-        legacy_external_path = get_hermes_home() / "scripts" / "hasos_policy_engine.py"
     except Exception as exc:
         logger.debug("Action safety gate: cannot resolve Hermes home, using bundled fallback if available: %s", exc)
         external_path = None
-        legacy_external_path = None
 
     bundled_path = Path(__file__).resolve().parent / "agent" / "action_safety_policy.py"
-    legacy_bundled_path = Path(__file__).resolve().parent / "agent" / "hasos_policy_engine_runtime.py"
-    candidate_paths = [p for p in (external_path, bundled_path, legacy_external_path, legacy_bundled_path) if p is not None]
+    candidate_paths = [p for p in (external_path, bundled_path) if p is not None]
 
     cached = _ACTION_SAFETY_POLICY_ENGINE_CACHE
     cached_path = cached_module = cached_mtime = None
@@ -551,13 +545,7 @@ def _load_action_safety_policy_engine() -> Any:
         logger.debug("Action safety gate import failed; failing open: %s", exc)
         module = None
     _ACTION_SAFETY_POLICY_ENGINE_CACHE = (path, module, current_mtime)
-    _HASOS_POLICY_ENGINE_CACHE = _ACTION_SAFETY_POLICY_ENGINE_CACHE
     return module
-
-
-def _load_hasos_policy_engine() -> Any:
-    """Deprecated compatibility alias for the generic action-safety engine."""
-    return _load_action_safety_policy_engine()
 
 
 def _action_safety_sanitize_text(policy_engine: Any, value: Any) -> str:
@@ -587,11 +575,6 @@ def _action_safety_sanitize_text(policy_engine: Any, value: Any) -> str:
     except Exception:
         pass
     return _fallback_sanitize(value)
-
-
-def _hasos_sanitize_text(policy_engine: Any, value: Any) -> str:
-    """Deprecated compatibility alias for action-safety sanitization."""
-    return _action_safety_sanitize_text(policy_engine, value)
 
 
 def _action_safety_source_pre_tool_gate(
@@ -658,25 +641,6 @@ def _action_safety_source_pre_tool_gate(
     }
     return json.dumps(blocked, ensure_ascii=False)
 
-
-def _hasos_source_pre_tool_gate(
-    function_name: str,
-    function_args: Dict[str, Any],
-    *,
-    task_id: Optional[str] = None,
-    tool_call_id: Optional[str] = None,
-    session_id: Optional[str] = None,
-    runtime_policy_context: Optional[Dict[str, Any]] = None,
-) -> Optional[str]:
-    """Deprecated compatibility alias for the action-safety pre-tool gate."""
-    return _action_safety_source_pre_tool_gate(
-        function_name,
-        function_args,
-        task_id=task_id,
-        tool_call_id=tool_call_id,
-        session_id=session_id,
-        runtime_policy_context=runtime_policy_context,
-    )
 
 
 # =========================================================================

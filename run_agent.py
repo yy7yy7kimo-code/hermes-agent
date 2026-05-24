@@ -428,12 +428,13 @@ _COMPLETION_CLAIM_SECRET_RE = re.compile(
     r"AIza[0-9A-Za-z_-]{20,}|-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----|"
     r"(?:api[_-]?key|token|secret|password|passwd|client[_-]?secret)\s*[:=]\s*['\"]?[^\s'\"]{8,})"
 )
-_HASOS_POLICY_ENGINE_CACHE: tuple[Path | None, Any | None] = (None, None)
+_POLICY_ENGINE_CACHE: tuple[Path | None, Any | None] = (None, None)
+_HASOS_POLICY_ENGINE_CACHE = _POLICY_ENGINE_CACHE  # legacy alias
 
-def _hasos_load_policy_engine_for_closeout() -> Any | None:
-    global _HASOS_POLICY_ENGINE_CACHE
+def _load_policy_engine_for_closeout() -> Any | None:
+    global _POLICY_ENGINE_CACHE
     path = get_hermes_home() / "scripts" / "hasos_policy_engine.py"
-    cached_path, cached_module = _HASOS_POLICY_ENGINE_CACHE
+    cached_path, cached_module = _POLICY_ENGINE_CACHE
     if cached_path == path:
         return cached_module
     module: Any | None = None
@@ -445,8 +446,10 @@ def _hasos_load_policy_engine_for_closeout() -> Any | None:
                 spec.loader.exec_module(module)
     except Exception:
         module = None
-    _HASOS_POLICY_ENGINE_CACHE = (path, module)
+    _POLICY_ENGINE_CACHE = (path, module)
     return module
+
+_hasos_load_policy_engine_for_closeout = _load_policy_engine_for_closeout  # legacy alias
 
 
 def _completion_claim_redact_text(text: str) -> str:
@@ -454,7 +457,7 @@ def _completion_claim_redact_text(text: str) -> str:
     raw = text or ""
     # Compatibility only: local HASOS installs may provide stronger redaction,
     # but the built-in completion gate must remain functional without it.
-    module = _hasos_load_policy_engine_for_closeout()
+    module = _load_policy_engine_for_closeout()
     try:
         sanitize_text = getattr(module, "sanitize_text", None) if module is not None else None
         if callable(sanitize_text):
@@ -542,10 +545,12 @@ def _completion_claim_gate_enabled() -> bool:
     return _completion_claim_config_enabled()
 
 
-def _hasos_closeout_gate_enabled() -> bool:
+def _completion_claim_gate_legacy_enabled() -> bool:
     return _completion_claim_gate_enabled() and os.environ.get("HERMES_HASOS_CLOSEOUT_GATE", "1").strip().lower() not in {
         "0", "false", "no", "off", "disabled",
     }
+
+_hasos_closeout_gate_enabled = _completion_claim_gate_legacy_enabled  # legacy alias
 
 
 def _completion_claim_gate_needed(user_message: Any, final_response: str) -> bool:
@@ -581,7 +586,7 @@ def _completion_claim_gate_needed(user_message: Any, final_response: str) -> boo
 
 
 def _hasos_closeout_gate_needed(user_message: Any, final_response: str) -> bool:
-    if not _hasos_closeout_gate_enabled():
+    if not _completion_claim_gate_legacy_enabled():
         return False
     return _completion_claim_gate_needed(user_message, final_response)
 
@@ -669,7 +674,7 @@ def _hasos_closeout_repair_template(missing_components: list[str]) -> str:
     return _completion_claim_repair_template(legacy_missing)
 
 
-def _run_hasos_template_quality_gate(timeout_seconds: int = 12) -> dict:
+def _run_template_quality_gate(timeout_seconds: int = 12) -> dict:
     """Run the local read-only HASOS template quality gate when installed.
 
     This gate is deliberately local/read-only.  It never prints credentials and
@@ -732,6 +737,8 @@ def _run_hasos_template_quality_gate(timeout_seconds: int = 12) -> dict:
         "stderr_preview": _hasos_redact_closeout_text(stderr)[:300] if stderr else "",
         "script": str(script),
     }
+
+_run_hasos_template_quality_gate = _run_template_quality_gate  # legacy alias
 
 
 def _evaluate_completion_claim_gate_impl(
@@ -4646,7 +4653,7 @@ class AIAgent:
         )
 
     @staticmethod
-    def _parse_hasos_release_gate_approval(messages: Optional[list]) -> Optional[dict]:
+    def _parse_release_gate_approval(messages: Optional[list]) -> Optional[dict]:
         """Parse trusted user approval evidence for Level-4C release work.
 
         Security boundary: this deliberately reads only the most recent user
@@ -4880,12 +4887,16 @@ class AIAgent:
             policy["evidence_id"] = fields["evidence_id_or_path"]
         return policy
 
-    def _hasos_runtime_policy_for_tool(self, function_name: str, function_args: dict, messages: Optional[list]) -> Optional[dict]:
+    _parse_hasos_release_gate_approval = _parse_release_gate_approval  # legacy alias
+
+    def _action_safety_runtime_policy_for_tool(self, function_name: str, function_args: dict, messages: Optional[list]) -> Optional[dict]:
         # Only attach the template-derived evidence to side-effect tool calls;
         # the policy engine still decides whether the call is actually Level 4C.
         if function_name not in {"terminal", "execute_code", "cronjob", "send_message", "browser_click", "browser_type"}:
             return None
-        return self._parse_hasos_release_gate_approval(messages)
+        return self._parse_release_gate_approval(messages)
+
+    _hasos_runtime_policy_for_tool = _action_safety_runtime_policy_for_tool  # legacy alias
 
     def _invoke_tool(self, function_name: str, function_args: dict, effective_task_id: str,
                      tool_call_id: Optional[str] = None, messages: list = None,

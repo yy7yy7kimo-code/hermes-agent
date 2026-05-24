@@ -61,7 +61,7 @@ def test_completion_claim_gate_still_runs_for_direct_debug_action():
 def test_completion_claim_gate_ignores_generic_permission_task(monkeypatch):
     monkeypatch.setattr(
         run_agent,
-        "_run_hasos_template_quality_gate",
+        "_run_template_quality_gate",
         lambda: {"status": "skipped", "passed": None},
     )
 
@@ -89,7 +89,7 @@ def test_completion_claim_gate_ignores_generic_permission_task(monkeypatch):
 def test_completion_claim_gate_ignores_final_response_without_task_markers(monkeypatch):
     monkeypatch.setattr(
         run_agent,
-        "_run_hasos_template_quality_gate",
+        "_run_template_quality_gate",
         lambda: {"status": "skipped", "passed": None},
     )
 
@@ -106,7 +106,7 @@ def test_completion_claim_gate_ignores_final_response_without_task_markers(monke
 def test_completion_claim_gate_uses_constrained_final_response_context_for_continuations(monkeypatch):
     monkeypatch.setattr(
         run_agent,
-        "_run_hasos_template_quality_gate",
+        "_run_template_quality_gate",
         lambda: {"status": "passed", "passed": True},
     )
 
@@ -147,7 +147,7 @@ def test_completion_claim_gate_uses_constrained_final_response_context_for_conti
 def test_completion_claim_gate_preserves_standard_wiki_privacy_triggers(monkeypatch, user_message):
     monkeypatch.setattr(
         run_agent,
-        "_run_hasos_template_quality_gate",
+        "_run_template_quality_gate",
         lambda: {"status": "passed", "passed": True},
     )
 
@@ -164,7 +164,7 @@ def test_completion_claim_gate_preserves_standard_wiki_privacy_triggers(monkeypa
 def test_completion_claim_gate_blocks_completion_claim_without_closeout(monkeypatch):
     monkeypatch.setattr(
         run_agent,
-        "_run_hasos_template_quality_gate",
+        "_run_template_quality_gate",
         lambda: {"status": "passed", "passed": True, "taskID": "canonical_template_runtime_quality_gate"},
     )
 
@@ -193,7 +193,7 @@ def test_completion_claim_gate_blocks_completion_claim_without_closeout(monkeypa
 def test_completion_claim_gate_reports_specific_missing_app_store_components(monkeypatch):
     monkeypatch.setattr(
         run_agent,
-        "_run_hasos_template_quality_gate",
+        "_run_template_quality_gate",
         lambda: {"status": "passed", "passed": True},
     )
 
@@ -221,7 +221,7 @@ def test_completion_claim_gate_reports_specific_missing_app_store_components(mon
 def test_completion_claim_gate_allows_completion_with_evidence_and_limitations(monkeypatch):
     monkeypatch.setattr(
         run_agent,
-        "_run_hasos_template_quality_gate",
+        "_run_template_quality_gate",
         lambda: {"status": "passed", "passed": True, "taskID": "canonical_template_runtime_quality_gate"},
     )
 
@@ -246,7 +246,7 @@ def test_completion_claim_gate_allows_completion_with_evidence_and_limitations(m
 def test_completion_claim_gate_rejects_placeholder_evidence_sections(monkeypatch):
     monkeypatch.setattr(
         run_agent,
-        "_run_hasos_template_quality_gate",
+        "_run_template_quality_gate",
         lambda: {"status": "passed", "passed": True, "taskID": "canonical_template_runtime_quality_gate"},
     )
 
@@ -275,7 +275,7 @@ def test_completion_claim_gate_rejects_placeholder_evidence_sections(monkeypatch
 def test_completion_claim_gate_rejects_placeholder_limitations_but_allows_explicit_none(monkeypatch):
     monkeypatch.setattr(
         run_agent,
-        "_run_hasos_template_quality_gate",
+        "_run_template_quality_gate",
         lambda: {"status": "passed", "passed": True, "taskID": "canonical_template_runtime_quality_gate"},
     )
     valid_none = (
@@ -439,7 +439,7 @@ def test_completion_claim_policy_honors_config_disable(monkeypatch):
 def test_completion_claim_gate_does_not_trigger_on_high_risk_blocked_checkpoint(monkeypatch):
     monkeypatch.setattr(
         run_agent,
-        "_run_hasos_template_quality_gate",
+        "_run_template_quality_gate",
         lambda: {"status": "passed", "passed": True},
     )
 
@@ -456,7 +456,7 @@ def test_completion_claim_gate_does_not_trigger_on_high_risk_blocked_checkpoint(
 def test_completion_claim_gate_rejects_weak_evidence_only_sections(monkeypatch):
     monkeypatch.setattr(
         run_agent,
-        "_run_hasos_template_quality_gate",
+        "_run_template_quality_gate",
         lambda: {"status": "passed", "passed": True},
     )
     final = (
@@ -485,7 +485,7 @@ def test_completion_claim_gate_rejects_weak_evidence_only_sections(monkeypatch):
 def test_completion_claim_gate_requires_explicit_wiki_skill_update_decision(monkeypatch):
     monkeypatch.setattr(
         run_agent,
-        "_run_hasos_template_quality_gate",
+        "_run_template_quality_gate",
         lambda: {"status": "passed", "passed": True, "taskID": "canonical_template_runtime_quality_gate"},
     )
 
@@ -509,7 +509,7 @@ def test_completion_claim_gate_requires_explicit_wiki_skill_update_decision(monk
 def test_completion_claim_gate_does_not_treat_pass_with_limitations_as_done(monkeypatch):
     monkeypatch.setattr(
         run_agent,
-        "_run_hasos_template_quality_gate",
+        "_run_template_quality_gate",
         lambda: {"status": "passed", "passed": True, "taskID": "canonical_template_runtime_quality_gate"},
     )
 
@@ -526,7 +526,7 @@ def test_completion_claim_gate_does_not_treat_pass_with_limitations_as_done(monk
 def test_completion_claim_gate_ignores_legacy_quality_gate_failure(monkeypatch):
     monkeypatch.setattr(
         run_agent,
-        "_run_hasos_template_quality_gate",
+        "_run_template_quality_gate",
         lambda: {"status": "failed", "passed": False, "failures": ["missing template"]},
     )
 
@@ -3285,7 +3285,7 @@ class TestRunConversation:
         self._setup_agent(agent)
         monkeypatch.setattr(
             run_agent,
-            "_run_hasos_template_quality_gate",
+            "_run_template_quality_gate",
             lambda: {"status": "passed", "passed": True},
         )
         agent.client.chat.completions.create.return_value = _mock_response(content="Draft response", finish_reason="stop")
@@ -6435,5 +6435,5 @@ stop_rules_checked: true
 redaction_checked: true
 release_security_gate_passed: true"""}]
 
-    assert agent._hasos_runtime_policy_for_tool("read_file", {"path": "x"}, messages) is None
-    assert agent._hasos_runtime_policy_for_tool("terminal", {"command": "submit for review"}, messages)["policy_authorized"] is True
+    assert agent._action_safety_runtime_policy_for_tool("read_file", {"path": "x"}, messages) is None
+    assert agent._action_safety_runtime_policy_for_tool("terminal", {"command": "submit for review"}, messages)["policy_authorized"] is True

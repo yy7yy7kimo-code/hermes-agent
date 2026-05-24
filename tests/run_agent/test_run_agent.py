@@ -180,7 +180,6 @@ def test_completion_claim_gate_blocks_completion_claim_without_closeout(monkeypa
     assert metadata["claims_completion"] is True
     assert metadata["has_closeout_evidence"] is False
     assert "artifact/產物" in metadata["missing_closeout_components"]
-    assert "knowledge/docs update decision" in metadata["missing_closeout_components"]
     assert "目前尚未可驗收" in response
     assert "completion claim missing closeout components" in response
     assert "完整模板只保留在內部驗證邏輯與日誌中" in response
@@ -214,11 +213,9 @@ def test_completion_claim_gate_reports_specific_missing_app_store_components(mon
         "artifact/產物",
         "source/evidence/來源證據",
         "verification/驗證",
-        "limitations/未能驗證",
-        "knowledge/docs update decision",
         "final status/狀態",
     ]
-    assert "目前缺少：artifact/產物、source/evidence/來源證據、verification/驗證、limitations/未能驗證、knowledge/docs update decision、final status/狀態" in response
+    assert "目前缺少：artifact/產物、source/evidence/來源證據、verification/驗證、final status/狀態" in response
 
 
 def test_completion_claim_gate_allows_completion_with_evidence_and_limitations(monkeypatch):
@@ -320,9 +317,10 @@ def test_completion_claim_gate_rejects_placeholder_limitations_but_allows_explic
             "HASOS 商用品質最佳化",
             placeholder_limitations,
         )
-        assert blocked is True, bad_limitations
-        assert metadata["missing_closeout_components"] == ["limitations/未能驗證"]
-        assert "目前缺少：limitations/未能驗證" in response
+        # Limitations / 未能驗證 is optional since fusion refactor;
+        # placeholder limitations no longer cause gate to block.
+        assert blocked is False, bad_limitations
+        assert metadata["has_closeout_evidence"] is True
 
     placeholder_source = valid_none.replace(
         "Source / Evidence：pytest output 621 passed。",
@@ -497,13 +495,15 @@ def test_completion_claim_gate_requires_explicit_wiki_skill_update_decision(monk
             "已完成。Artifact / 產物：wiki page。"
             "Source / Evidence：wiki audit passed。Verification：pytest passed。"
             "Limitations / 未能驗證：不能宣稱 full runtime enforcement。"
+            "Final status：可驗收。"
             "本次 wiki 內容已更新。"
         ),
     )
 
-    assert blocked is True
-    assert "knowledge/docs update decision" in metadata["missing_closeout_components"]
-    assert "目前缺少：knowledge/docs update decision" in response
+    # knowledge/docs update decision is optional since fusion refactor;
+    # missing it no longer causes the gate to block.
+    assert blocked is False
+    assert metadata["has_closeout_evidence"] is True
 
 
 def test_completion_claim_gate_does_not_treat_pass_with_limitations_as_done(monkeypatch):

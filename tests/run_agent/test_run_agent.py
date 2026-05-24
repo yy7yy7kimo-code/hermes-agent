@@ -103,7 +103,7 @@ def test_completion_claim_gate_ignores_final_response_without_task_markers(monke
     assert blocked is False
 
 
-def test_completion_claim_gate_uses_constrained_final_response_context_for_continuations(monkeypatch):
+def test_completion_claim_gate_does_not_infer_scope_from_final_response_for_continuations(monkeypatch):
     monkeypatch.setattr(
         run_agent,
         "_run_template_quality_gate",
@@ -114,15 +114,43 @@ def test_completion_claim_gate_uses_constrained_final_response_context_for_conti
         "Updated App Store privacy labels. Done.",
         "Updated source ledger. Done.",
         "Updated commercial-quality canonical standard. Done.",
+        "Wiki / Graph optimization verified. Final status：可驗收。",
     ):
         response, metadata, blocked = run_agent.apply_completion_claim_gate(
             "go ahead",
             final_response,
         )
 
-        assert blocked is True
-        assert metadata["claims_completion"] is True
-        assert "目前尚未可驗收" in response
+        assert response == final_response
+        assert metadata is None
+        assert blocked is False
+        assert "目前缺少" not in response
+        assert "Completion claim gate" not in response
+
+
+def test_completion_claim_gate_does_not_show_fixed_closeout_for_generic_optimization(monkeypatch):
+    monkeypatch.setattr(
+        run_agent,
+        "_run_template_quality_gate",
+        lambda: {"status": "passed", "passed": True},
+    )
+
+    final_response = (
+        "已完成優化。\n"
+        "- Wiki / Graph freshness verified.\n"
+        "- Skills and runtime checks passed.\n"
+        "Final status：可驗收。"
+    )
+    response, metadata, blocked = run_agent.apply_completion_claim_gate(
+        "繼續完成優化",
+        final_response,
+    )
+
+    assert response == final_response
+    assert metadata is None
+    assert blocked is False
+    assert "目前缺少" not in response
+    assert "Completion claim gate" not in response
 
 
 @pytest.mark.parametrize(

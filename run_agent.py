@@ -574,14 +574,18 @@ def _completion_claim_gate_needed(user_message: Any, final_response: str) -> boo
         return False
     if _completion_claim_is_explanatory_followup(user_text):
         return False
+    # User-visible closeout repair text is intentionally scoped by the user's
+    # latest task request only.  The final response may legitimately mention
+    # words such as "wiki", "security", "verified", or "done" while reporting
+    # ordinary maintenance progress; using those response words as a trigger
+    # causes fixed closeout text to leak into unrelated Telegram replies.  If a
+    # continuation like "go ahead" needs the gate, the governing scope must be
+    # carried by the user/task context rather than inferred from assistant prose.
     return (
         _completion_claim_text_has_any(user_text, _COMPLETION_CLAIM_EXPLICIT_TASK_MARKERS)
         or _completion_claim_text_has_any(user_text, _COMPLETION_CLAIM_HIGH_RISK_TASK_MARKERS)
         or has_app_permission_marker
         or (has_permission_marker and not filesystem_permission_context)
-        or _completion_claim_text_has_any(final_response, _COMPLETION_CLAIM_EXPLICIT_TASK_MARKERS)
-        or _completion_claim_text_has_any(final_response, _COMPLETION_CLAIM_HIGH_RISK_TASK_MARKERS)
-        or _completion_claim_text_has_any(final_response, _COMPLETION_CLAIM_FINAL_RESPONSE_TASK_MARKERS)
     )
 
 

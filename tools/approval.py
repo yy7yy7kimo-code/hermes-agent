@@ -139,8 +139,6 @@ _ACTION_SAFETY_RUNTIME_POLICY_TARGET = (
     r'policies/runtime-release-gate-evidence\.json|'
     r'standards/HASOS/policies/runtime-release-gate-evidence\.json)'
 )
-_HASOS_GATE_HOME = _ACTION_SAFETY_GATE_HOME
-_HASOS_RUNTIME_POLICY_TARGET = _ACTION_SAFETY_RUNTIME_POLICY_TARGET
 _ACTION_SAFETY_RELATIVE_POLICY_TARGET = (
     r'(?:scripts/(?:action_safety_policy\.py|hasos_policy_engine\.py|canonical_template_audit\.py)|'
     r'policies/action-safety-release-gate-evidence\.json|'
